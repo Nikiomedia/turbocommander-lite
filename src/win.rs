@@ -248,13 +248,18 @@ pub fn cloud_folders() -> Vec<(&'static str, PathBuf)> {
 
 /// Zeichenkette aus dem Zweig des angemeldeten Benutzers; ein leerer `name` meint den Standardwert des Schlüssels.
 fn reg_text(key: &str, name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    reg_text_in(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, key, name)
+}
+
+/// Zeichenkette aus einem Zweig der Registry; ein leerer `name` meint den Standardwert des Schlüssels.
+fn reg_text_in(root: windows_sys::Win32::System::Registry::HKEY, key: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
     let (key, name) = (wide(key), wide(name));
     let mut buf = [0u16; 1024];
     let mut size = (buf.len() * 2) as u32;
     let status = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             key.as_ptr(),
             name.as_ptr(),
             RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
@@ -266,12 +271,24 @@ fn reg_text(key: &str, name: &str) -> Option<String> {
     (status == 0).then(|| from_wide_buf(&buf))
 }
 
+/// Gibt es den Wert, gleich welcher Art? Manche Schalter sind leere Zeichenketten („Extended").
+fn reg_has(root: windows_sys::Win32::System::Registry::HKEY, key: &str, name: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{RRF_RT_ANY, RegGetValueW};
+    let (key, name) = (wide(key), wide(name));
+    unsafe { RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_ANY, null_mut(), null_mut(), null_mut()) == 0 }
+}
+
 /// Namen der Unterschlüssel im Zweig des angemeldeten Benutzers.
 fn reg_subkeys(key: &str) -> Vec<String> {
-    use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW};
+    reg_subkeys_in(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, key)
+}
+
+/// Namen der Unterschlüssel, in der Reihenfolge der Registry.
+fn reg_subkeys_in(root: windows_sys::Win32::System::Registry::HKEY, key: &str) -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{HKEY, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW};
     let key = wide(key);
     let mut handle: HKEY = null_mut();
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut handle) } != 0 {
+    if unsafe { RegOpenKeyExW(root, key.as_ptr(), 0, KEY_READ, &mut handle) } != 0 {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -390,8 +407,193 @@ pub fn shell_open(path: &Path) -> bool {
     shell_execute(path, None)
 }
 
-pub fn shell_open_with(path: &Path) -> bool {
-    shell_execute(path, Some("openas"))
+/// Zeigt den Windows-Dialog „Öffnen mit": eine App wählen, auf Wunsch als Standard merken, die Datei damit öffnen.
+/// Das Verb „openas" über `ShellExecute` tut das seit Windows 8 nur noch bei Dateien ohne Zuordnung.
+pub fn shell_open_with(path: &Path, owner: Option<isize>) {
+    let path = path.to_path_buf();
+    // Der Dialog kehrt erst nach der Wahl zurück; im eigenen Thread bleibt das Programm bedienbar.
+    std::thread::spawn(move || {
+        use windows_sys::Win32::UI::Shell::{
+            OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SHOpenWithDialog,
+        };
+        with_com(|| {
+            let file = wide_path(&path);
+            let info = OPENASINFO {
+                pcszFile: file.as_ptr(),
+                pcszClass: null(),
+                oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC,
+            };
+            let res = unsafe { SHOpenWithDialog(owner.map_or(null_mut(), |h| h as HWND), &info) };
+            // 0x800704C7: abgebrochen
+            if res < 0 && res != 0x800704C7_u32 as i32 {
+                eprintln!("Öffnen mit: SHOpenWithDialog meldet {res:#x}");
+            }
+        });
+    });
+}
+
+/// Führt `run` in einem Thread aus, der COM für Shell-Dialoge und Shell-Befehle eingerichtet hat.
+fn with_com<T>(run: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+    let com = unsafe { CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) } >= 0;
+    let out = run();
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    out
+}
+
+/// Ein Befehl, den ein Dateityp in der Registry anbietet und den der Explorer im Kontextmenü zeigt –
+/// „Mit PowerShell ausführen", „Bearbeiten", „Als Administrator ausführen".
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileVerb {
+    /// Name des Befehls in der Registry; damit startet ihn `shell_verb`
+    pub verb: String,
+    /// Der eingetragene Anzeigename; ohne ihn benennt `label` die bekannten Befehle selbst
+    pub name: Option<String>,
+    /// Braucht Administratorrechte (Schild-Symbol)
+    pub admin: bool,
+    /// Startet eine Konsole (PowerShell, Eingabeaufforderung)
+    pub console: bool,
+}
+
+impl FileVerb {
+    pub fn label(&self) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
+        use crate::lang::t;
+        match self.verb.to_ascii_lowercase().as_str() {
+            "edit" => t("Bearbeiten", "Edit"),
+            "print" => t("Drucken", "Print"),
+            "runas" => t("Als Administrator ausführen", "Run as administrator"),
+            "play" => t("Wiedergeben", "Play"),
+            "preview" => t("Vorschau", "Preview"),
+            "windows.powershell.run" => t("Mit PowerShell ausführen", "Run with PowerShell"),
+            _ => self.verb.as_str(),
+        }
+        .to_string()
+    }
+}
+
+/// Die Befehle, die der Explorer für Dateien mit dieser Endung (klein, ohne Punkt) anbietet – ohne „Öffnen" und
+/// „Öffnen mit", die das Menü selbst hat. Einmal gelesen, bleibt das Ergebnis für die Laufzeit gemerkt.
+pub fn file_verbs(ext: &str) -> Vec<FileVerb> {
+    static KNOWN: std::sync::Mutex<Vec<(String, Vec<FileVerb>)>> = std::sync::Mutex::new(Vec::new());
+    if ext.is_empty() {
+        return Vec::new();
+    }
+    let mut known = KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, verbs)) = known.iter().find(|(known_ext, _)| known_ext == ext) {
+        return verbs.clone();
+    }
+    let verbs = read_file_verbs(ext);
+    known.push((ext.to_string(), verbs.clone()));
+    verbs
+}
+
+/// Liest die Befehle aus den Schlüsseln, die Windows für eine Endung zusammenführt: die gewählte App
+/// (UserChoice), die eingetragene Klasse, die Endung selbst, `SystemFileAssociations` für Endung und Dateiart.
+/// Allgemeine Einträge für alle Dateien (`*`) bleiben weg; dort hängen meist Erweiterungen ohne eigenen Befehl.
+fn read_file_verbs(ext: &str) -> Vec<FileVerb> {
+    use windows_sys::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER};
+    let dot = format!(".{ext}");
+    let choice = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{dot}");
+    let mut classes: Vec<String> = Vec::new();
+    let candidates = [
+        reg_text_in(HKEY_CURRENT_USER, &format!(r"{choice}\UserChoiceLatest\ProgId"), "ProgId"),
+        reg_text_in(HKEY_CURRENT_USER, &format!(r"{choice}\UserChoice"), "ProgId"),
+        reg_text_in(HKEY_CLASSES_ROOT, &dot, ""),
+        Some(dot.clone()),
+        Some(format!(r"SystemFileAssociations\{dot}")),
+        reg_text_in(HKEY_CLASSES_ROOT, &dot, "PerceivedType").map(|kind| format!(r"SystemFileAssociations\{kind}")),
+    ];
+    for class in candidates.into_iter().flatten() {
+        if !class.is_empty() && !classes.iter().any(|known| known.eq_ignore_ascii_case(&class)) {
+            classes.push(class);
+        }
+    }
+    let mut verbs: Vec<FileVerb> = Vec::new();
+    for class in &classes {
+        let shell = format!(r"{class}\shell");
+        for verb in reg_subkeys_in(HKEY_CLASSES_ROOT, &shell) {
+            let lower = verb.to_ascii_lowercase();
+            // „printto" dient dem Ziehen auf einen Drucker und steht auch im Explorer nie im Menü.
+            if matches!(lower.as_str(), "open" | "openas" | "printto")
+                || verbs.iter().any(|known| known.verb.eq_ignore_ascii_case(&verb))
+            {
+                continue;
+            }
+            let key = format!(r"{shell}\{verb}");
+            // Nur mit Umschalt sichtbar, abgeschaltet, nur für Programme, oder an Bedingungen geknüpft, die sich
+            // ohne die Shell nicht prüfen lassen
+            let hidden = ["Extended", "LegacyDisable", "ProgrammaticAccessOnly", "AppliesTo"]
+                .iter()
+                .any(|flag| reg_has(HKEY_CLASSES_ROOT, &key, flag));
+            let command_key = format!(r"{key}\command");
+            let command = reg_text_in(HKEY_CLASSES_ROOT, &command_key, "").unwrap_or_default();
+            let runnable = !command.trim().is_empty() || reg_has(HKEY_CLASSES_ROOT, &command_key, "DelegateExecute");
+            if hidden || !runnable {
+                continue;
+            }
+            let name = ["MUIVerb", ""]
+                .iter()
+                .filter_map(|value| reg_text_in(HKEY_CLASSES_ROOT, &key, value))
+                .find(|text| !text.trim().is_empty())
+                .and_then(|text| menu_text(&text));
+            let program = command.to_ascii_lowercase();
+            verbs.push(FileVerb {
+                admin: lower == "runas" || reg_has(HKEY_CLASSES_ROOT, &key, "HasLUAShield"),
+                console: ["powershell.exe", "pwsh.exe", "cmd.exe"].iter().any(|exe| program.contains(exe)),
+                name,
+                verb,
+            });
+        }
+    }
+    verbs
+}
+
+/// Macht aus einem Anzeigenamen der Registry Menütext: löst Verweise auf Texte in Programmdateien auf
+/// („@shell32.dll,-1234") und entfernt die Markierung der Zugriffstaste („&Bearbeiten").
+fn menu_text(raw: &str) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::SHLoadIndirectString;
+    let text = if raw.starts_with('@') {
+        let source = wide(raw);
+        let mut buf = [0u16; 512];
+        let res = unsafe { SHLoadIndirectString(source.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, null()) };
+        if res < 0 {
+            return None;
+        }
+        from_wide_buf(&buf)
+    } else {
+        raw.to_string()
+    };
+    let text = text.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Startet einen Befehl des Dateityps (aus `file_verbs`) für eine Datei, im eigenen Thread: manche Befehle
+/// starten eine App über die Shell und brauchen dafür einen Moment.
+pub fn shell_verb(path: &Path, verb: &str) {
+    let (path, verb) = (path.to_path_buf(), verb.to_string());
+    std::thread::spawn(move || with_com(|| run_verb(&path, &verb, SW_SHOWNORMAL)));
+}
+
+/// Führt den Befehl aus und kehrt erst zurück, wenn er gestartet ist.
+fn run_verb(path: &Path, verb: &str, show: i32) -> bool {
+    use windows_sys::Win32::UI::Shell::SEE_MASK_NOASYNC;
+    let (file, verb) = (wide_path(path), wide(verb));
+    let dir = path.parent().map(wide_path);
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    // Über das Kontextmenü der Datei: so laufen auch Befehle, die ein Programm per COM bereitstellt.
+    info.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpDirectory = dir.as_ref().map_or(null(), |d| d.as_ptr());
+    info.nShow = show;
+    unsafe { ShellExecuteExW(&mut info) != 0 }
 }
 
 /// Startet ein Programm mit Parametern im angegebenen Ordner. Windows sucht den Namen wie im „Ausführen"-Dialog:
@@ -804,6 +1006,47 @@ mod tests {
         }
         assert!(found, "der Dialog ist nicht erschienen");
         assert_eq!(worker.join().unwrap(), None);
+    }
+
+    #[test]
+    fn script_and_program_files_offer_their_commands() {
+        // Windows bringt für .ps1 „Mit PowerShell ausführen" mit, für Programme „Als Administrator ausführen".
+        let script = file_verbs("ps1");
+        let run = script.iter().find(|v| v.verb.eq_ignore_ascii_case("Windows.PowerShell.Run")).expect("kein PowerShell-Befehl");
+        assert!(run.console && !run.admin);
+        assert!(run.name.as_deref().is_some_and(|name| !name.contains('@') && !name.contains('&')), "{:?}", run.name);
+        assert!(!script.iter().any(|v| v.verb.eq_ignore_ascii_case("open") || v.verb.eq_ignore_ascii_case("openas")));
+        let program = file_verbs("exe");
+        assert!(program.iter().any(|v| v.verb.eq_ignore_ascii_case("runas") && v.admin), "{program:?}");
+        assert!(file_verbs("").is_empty());
+        // Beim zweiten Mal aus dem Gedächtnis, mit demselben Ergebnis
+        assert_eq!(file_verbs("ps1"), script);
+    }
+
+    #[test]
+    fn menu_texts_lose_the_access_key_mark() {
+        assert_eq!(menu_text("&Bearbeiten").as_deref(), Some("Bearbeiten"));
+        assert_eq!(menu_text("Suchen && Ersetzen").as_deref(), Some("Suchen & Ersetzen"));
+        assert_eq!(menu_text("  "), None);
+        assert!(menu_text("@shell32.dll,-8506").is_some_and(|text| !text.starts_with('@')));
+    }
+
+    #[test]
+    #[ignore = "startet PowerShell unsichtbar"]
+    fn the_powershell_command_runs_the_script() {
+        let dir = std::env::temp_dir().join(format!("tc-verb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("probe skript.ps1");
+        let done = dir.join("fertig.txt");
+        std::fs::write(&script, format!("Set-Content -LiteralPath '{}' -Value ok", done.display())).unwrap();
+        assert!(with_com(|| run_verb(&script, "Windows.PowerShell.Run", 0)));
+        let ran = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            done.exists()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ran, "das Skript ist nicht gelaufen");
     }
 
     /// Überschreibt die Zwischenablage – daher nur auf ausdrücklichen Wunsch.

@@ -768,6 +768,7 @@ impl App {
                     (Key::F5, Cmd::Copy),
                     (Key::F6, Cmd::Move),
                     (Key::F7, Cmd::NewFolder),
+                    (Key::F8, Cmd::NewFile),
                     (Key::F9, Cmd::ToggleLayout),
                 ];
                 for (key, cmd) in plain {
@@ -775,10 +776,11 @@ impl App {
                         cmds.push(cmd);
                     }
                 }
+                // Umschalt+F4 wie im Total Commander; F8 ist seit 0.3.2 „Neue Datei", Löschen liegt auf Entf.
                 if i.key_pressed(Key::F4) && m.shift {
                     cmds.push(Cmd::NewFile);
                 }
-                if i.key_pressed(Key::Delete) || i.key_pressed(Key::F8) {
+                if i.key_pressed(Key::Delete) {
                     cmds.push(if m.shift { Cmd::DeletePermanent } else { Cmd::Delete });
                 }
                 escape = i.key_pressed(Key::Escape);
@@ -868,7 +870,12 @@ impl App {
             }
             Cmd::OpenWith => {
                 if let Some(path) = self.current_local() {
-                    win::shell_open_with(&path);
+                    win::shell_open_with(&path, self.hwnd);
+                }
+            }
+            Cmd::Verb(verb) => {
+                if let Some(path) = self.current_local() {
+                    win::shell_verb(&path, &verb);
                 }
             }
             Cmd::OpenInNewTab => {
@@ -1412,7 +1419,7 @@ impl App {
                 }
             };
             item(ui, icons::FOLDER_PLUS, t("Neuer Ordner", "New folder"), "F7", Cmd::NewFolder);
-            item(ui, icons::FILE_PLUS, t("Neue Datei", "New file"), &key("Umschalt+F4"), Cmd::NewFile);
+            item(ui, icons::FILE_PLUS, t("Neue Datei", "New file"), "F8", Cmd::NewFile);
             // Der Eintrag nennt, was zurückgenommen würde.
             let undo_label = match self.undo_stack.last() {
                 Some(UndoEntry::Rename { .. }) => t("Umbenennen rückgängig", "Undo rename").to_owned(),
@@ -1818,6 +1825,8 @@ impl App {
         let writable = self.panes[a].tab().loc.writable();
         let removable = self.panes[a].tab().loc.removable();
         let can_create = writable;
+        // Leere Dateien entstehen nur in Ordnern auf diesem PC, nicht in ZIP-Archiven oder an Geräten.
+        let local = self.panes[a].tab().loc.is_local();
         // Taste, Beschriftung, Symbol, Befehl, verfügbar, Hinweis
         let items: Vec<(String, String, &str, Cmd, bool, String)> = [
             ("F2", t("Umbenennen", "Rename"), icons::PENCIL_SIMPLE, Cmd::Rename, selection && writable, t("Umbenennen", "Rename")),
@@ -1832,14 +1841,7 @@ impl App {
                 t("Ins andere Fenster verschieben", "Move to other pane"),
             ),
             ("F7", t("Ordner", "Folder"), icons::FOLDER_PLUS, Cmd::NewFolder, can_create, t("Neuer Ordner", "New folder")),
-            (
-                "F8",
-                t("Löschen", "Delete"),
-                icons::TRASH,
-                Cmd::Delete,
-                selection && (removable || self.panes[a].tab().loc == Location::RecycleBin),
-                t("Löschen (Umschalt: endgültig)", "Delete (Shift: permanently)"),
-            ),
+            ("F8", t("Neue Datei", "New file"), icons::FILE_PLUS, Cmd::NewFile, local, t("Neue, leere Datei anlegen", "Create a new, empty file")),
         ]
         .into_iter()
         .map(|(key, label, icon, cmd, enabled, tip)| (key.to_owned(), label.to_owned(), icon, cmd, enabled, tip.to_owned()))

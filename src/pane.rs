@@ -65,6 +65,8 @@ pub struct Env<'a> {
 pub enum Cmd {
     Open,
     OpenWith,
+    /// Ein Befehl des Dateityps aus der Registry, etwa „Mit PowerShell ausführen" (siehe `win::file_verbs`)
+    Verb(String),
     OpenInNewTab,
     OpenInOther,
     Reveal,
@@ -3358,6 +3360,8 @@ struct MenuInfo {
     count: usize,
     single_dir: bool,
     single_file: bool,
+    /// Endung der einzelnen gewählten Datei (klein, ohne Punkt), sonst leer
+    ext: String,
     any_dir: bool,
     is_zip: bool,
     local: bool,
@@ -3382,6 +3386,7 @@ impl MenuInfo {
             count: sel.len(),
             single_dir: sel.len() == 1 && first.is_some_and(|e| e.is_dir),
             single_file: sel.len() == 1 && first.is_some_and(|e| !e.is_dir),
+            ext: first.filter(|e| sel.len() == 1 && !e.is_dir).map(|e| e.ext().to_string()).unwrap_or_default(),
             any_dir: sel.iter().any(|&i| tab.entries[i].is_dir),
             is_zip: sel.len() == 1 && first.is_some_and(|e| !e.is_dir && vfs::is_zip_name(&e.name)),
             local: tab.loc.is_local(),
@@ -3429,6 +3434,18 @@ fn cloud_mark(e: &Entry, in_cloud: bool) -> Option<(&'static str, bool, bool)> {
     }
 }
 
+/// Symbol für einen Befehl des Dateityps
+fn verb_icon(verb: &crate::win::FileVerb) -> &'static str {
+    match verb.verb.to_ascii_lowercase().as_str() {
+        _ if verb.admin => icons::SHIELD_CHECK,
+        "edit" => icons::NOTE_PENCIL,
+        "print" => icons::PRINTER,
+        "play" => icons::PLAY,
+        _ if verb.console => icons::TERMINAL_WINDOW,
+        _ => icons::ARROW_SQUARE_OUT,
+    }
+}
+
 fn entry_menu(ui: &mut Ui, p: &Palette, m: &MenuInfo, out: &mut Vec<Cmd>) {
     menu_begin(ui, 262.0);
     let mut item = |ui: &mut Ui, icon: &str, label: &str, key: &str, enabled: bool, cmd: Cmd| {
@@ -3450,6 +3467,10 @@ fn entry_menu(ui: &mut Ui, p: &Palette, m: &MenuInfo, out: &mut Vec<Cmd>) {
         item(ui, icons::SQUARE_SPLIT_VERTICAL, t("Im anderen Fenster öffnen", "Open in other pane"), "", true, Cmd::OpenInOther);
     }
     if m.single_file && m.on_disk {
+        // Die Befehle des Dateityps wie im Explorer: „Bearbeiten", „Mit PowerShell ausführen" …
+        for verb in crate::win::file_verbs(&m.ext) {
+            item(ui, verb_icon(&verb), &verb.label(), "", true, Cmd::Verb(verb.verb.clone()));
+        }
         item(ui, icons::APP_WINDOW, t("Öffnen mit …", "Open with …"), "", true, Cmd::OpenWith);
     }
     if m.drives {
@@ -3520,7 +3541,7 @@ fn background_menu(ui: &mut Ui, p: &Palette, m: &MenuInfo, show_hidden: bool, ou
     item(ui, icons::CLIPBOARD, t("Einfügen", "Paste"), &key("Strg+V"), m.can_paste && m.writable, Cmd::ClipPaste);
     menu_separator(ui, p);
     item(ui, icons::FOLDER_PLUS, t("Neuer Ordner", "New folder"), "F7", m.writable, Cmd::NewFolder);
-    item(ui, icons::FILE_PLUS, t("Neue Datei", "New file"), &key("Umschalt+F4"), m.local, Cmd::NewFile);
+    item(ui, icons::FILE_PLUS, t("Neue Datei", "New file"), "F8", m.local, Cmd::NewFile);
     menu_separator(ui, p);
     item(ui, icons::ARROWS_CLOCKWISE, t("Aktualisieren", "Refresh"), &key("Strg+R"), true, Cmd::Refresh);
     item(ui, icons::SELECTION_ALL, t("Alles markieren", "Select all"), &key("Strg+A"), !m.drives, Cmd::SelectAll);

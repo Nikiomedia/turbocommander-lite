@@ -107,8 +107,8 @@ be used on the same PC. To remove TurboCommander Lite, delete the exe and that f
 | <kbd>F5</kbd> | Copy to other pane | <kbd>Ctrl</kbd>+<kbd>T</kbd> / <kbd>W</kbd> | New tab / Close tab |
 | <kbd>F6</kbd> | Move to other pane | <kbd>Ctrl</kbd>+<kbd>Tab</kbd> | Next tab |
 | <kbd>F7</kbd> | New folder | <kbd>Ctrl</kbd>+<kbd>R</kbd> | Refresh |
-| <kbd>Shift</kbd>+<kbd>F4</kbd> | New file | <kbd>Ctrl</kbd>+<kbd>H</kbd> | Show / hide hidden files |
-| <kbd>F8</kbd> or <kbd>Del</kbd> | Delete (with <kbd>Shift</kbd>: permanently) | <kbd>Ctrl</kbd>+<kbd>D</kbd> | Add folder to favorites |
+| <kbd>F8</kbd> or <kbd>Shift</kbd>+<kbd>F4</kbd> | New file | <kbd>Ctrl</kbd>+<kbd>H</kbd> | Show / hide hidden files |
+| <kbd>Del</kbd> | Delete (with <kbd>Shift</kbd>: permanently) | <kbd>Ctrl</kbd>+<kbd>D</kbd> | Add folder to favorites |
 | <kbd>F9</kbd> | Panes stacked / side by side | <kbd>Ctrl</kbd>+<kbd>U</kbd> | Swap panes |
 | <kbd>Alt</kbd>+<kbd>Enter</kbd> | Properties | <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo copy, move, delete, rename |
 | <kbd>Esc</kbd> | Clear selection / filter | <kbd>Ctrl</kbd>+<kbd>B</kbd> | Thumbnail view |

@@ -2,6 +2,24 @@
 
 All notable changes to TurboCommander Lite are listed here.
 
+## 0.3.2 – 2026-11-30
+
+### New
+- **Commands of the file type**: The context menu of a file now lists the commands its file type registers in
+  Windows, just like Explorer. For example *Run with PowerShell* and *Edit* for `.ps1` scripts, *Run as
+  administrator* for programs and batch files, *Print* or *Set as desktop background* for pictures. They appear
+  between *Open* and *Open with …*; names come from Windows in its display language.
+
+### Fixed
+- **Open with …** did nothing for files that already had an associated program. It now shows the Windows dialog
+  for choosing an app, including the option to always use it for this file type.
+
+### Changed
+- **F8 creates a new file**: The F8 button in the bar at the bottom and the F8 key now create a new, empty file in
+  the current folder (asking for its name, as F7 does for folders). Until now this was only available through
+  Shift+F4, which still works, and the context menu. Deleting stays on Del (Shift+Del: permanently) and in the
+  context menu; F8 no longer deletes.
+
 ## 0.3.1 – 2026-11-30
 
 ### Fixed

@@ -110,8 +110,8 @@ beide auf demselben PC nutzen lassen. Zum Entfernen genügt es, die exe und dies
 | <kbd>F5</kbd> | Ins andere Fenster kopieren | <kbd>Strg</kbd>+<kbd>T</kbd> / <kbd>W</kbd> | Neuer Tab / Tab schließen |
 | <kbd>F6</kbd> | Ins andere Fenster verschieben | <kbd>Strg</kbd>+<kbd>Tab</kbd> | Nächster Tab |
 | <kbd>F7</kbd> | Neuer Ordner | <kbd>Strg</kbd>+<kbd>R</kbd> | Aktualisieren |
-| <kbd>Umschalt</kbd>+<kbd>F4</kbd> | Neue Datei | <kbd>Strg</kbd>+<kbd>H</kbd> | Versteckte Dateien ein/aus |
-| <kbd>F8</kbd> oder <kbd>Entf</kbd> | Löschen (mit <kbd>Umschalt</kbd>: endgültig) | <kbd>Strg</kbd>+<kbd>D</kbd> | Ordner zu Favoriten |
+| <kbd>F8</kbd> oder <kbd>Umschalt</kbd>+<kbd>F4</kbd> | Neue Datei | <kbd>Strg</kbd>+<kbd>H</kbd> | Versteckte Dateien ein/aus |
+| <kbd>Entf</kbd> | Löschen (mit <kbd>Umschalt</kbd>: endgültig) | <kbd>Strg</kbd>+<kbd>D</kbd> | Ordner zu Favoriten |
 | <kbd>F9</kbd> | Fenster über-/nebeneinander | <kbd>Strg</kbd>+<kbd>U</kbd> | Fenster tauschen |
 | <kbd>Alt</kbd>+<kbd>Enter</kbd> | Eigenschaften | <kbd>Strg</kbd>+<kbd>Z</kbd> | Kopieren, Verschieben, Löschen, Umbenennen rückgängig |
 | <kbd>Esc</kbd> | Markierung / Filter aufheben | <kbd>Strg</kbd>+<kbd>B</kbd> | Miniaturansicht |

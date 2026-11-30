@@ -728,11 +728,8 @@ impl App {
             ("F5".to_owned(), t("Ins andere Fenster kopieren", "Copy to other pane")),
             ("F6".to_owned(), t("Ins andere Fenster verschieben", "Move to other pane")),
             ("F7".to_owned(), t("Neuer Ordner", "New folder")),
-            (key("Umschalt+F4"), t("Neue Datei", "New file")),
-            (
-                t("F8 oder Entf", "F8 or Del").to_owned(),
-                t("Löschen (mit Umschalt: endgültig)", "Delete (with Shift: permanently)"),
-            ),
+            (t("F8 oder Umschalt+F4", "F8 or Shift+F4").to_owned(), t("Neue Datei", "New file")),
+            (key("Entf"), t("Löschen (mit Umschalt: endgültig)", "Delete (with Shift: permanently)")),
             ("F9".to_owned(), t("Fenster über-/nebeneinander", "Panes stacked / side by side")),
             (key("Strg+C / X / V"), t("Kopieren / Ausschneiden / Einfügen", "Copy / Cut / Paste")),
             (key("Strg+A"), t("Alles markieren", "Select all")),
