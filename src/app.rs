@@ -23,7 +23,7 @@ use crate::tf;
 use crate::theme::{self, Palette, ThemeMode};
 use crate::util::{fmt_size, invalid_name_reason, today};
 use crate::vfs::{Bus, Location, Msg, SortKey, io_msg};
-use crate::widgets::{draw_text, icon_button, menu_begin, menu_item, menu_separator, progress_bar, text_width};
+use crate::widgets::{double_clicked, draw_text, icon_button, menu_begin, menu_item, menu_separator, progress_bar, text_width};
 use crate::{backup, script, win};
 
 const TOP_H: f32 = 46.0;
@@ -1717,7 +1717,7 @@ impl App {
                 self.cfg.split = (self.cfg.split + delta / total).clamp(0.15, 0.85);
             }
         }
-        if split.double_clicked() {
+        if double_clicked(&split) {
             self.cfg.split = 0.5;
         }
 
@@ -2213,6 +2213,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
+        crate::widgets::track_clicks(&ctx);
         self.frames += 1;
         if self.first_frame.is_none() {
             self.first_frame = Some(self.args.process_start.unwrap_or(self.started).elapsed());

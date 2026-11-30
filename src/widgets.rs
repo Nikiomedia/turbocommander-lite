@@ -11,6 +11,62 @@ pub fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
     ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, Color32::WHITE)).size().x
 }
 
+// ---------------------------------------------------------------- Doppelklick
+
+/// Doppelklicks nach Windows-Art.
+///
+/// egui zählt einen Klick als Dreifachklick, sobald der vorletzte Klick weniger als die doppelte Doppelklickzeit
+/// zurückliegt (bei den üblichen 500 ms in Windows also eine Sekunde) – und meldet dann keinen Doppelklick.
+/// Wer kurz vorher geklickt hatte (einen Eintrag gewählt, einen Ordner geöffnet), bekam statt Öffnen nur einen
+/// einfachen Klick: auf dem Namen ging das Umbenennen auf, daneben passierte gar nichts. Hier zählt wie in
+/// Windows nur der Abstand zum vorigen Klick, und nach einem Doppelklick beginnt die Zählung von vorn.
+#[derive(Clone, Copy, Default)]
+struct Clicks {
+    /// Zeit und Ort des letzten Klicks, der noch der erste eines Doppelklicks werden kann
+    first: Option<(f64, Pos2)>,
+    /// Der Klick in diesem Bild ist der zweite eines Doppelklicks.
+    double: bool,
+}
+
+fn clicks_id() -> Id {
+    Id::new("turbo-double-click")
+}
+
+/// Einmal pro Bild aufrufen, bevor Bedienelemente nach [`double_clicked`] fragen.
+pub fn track_clicks(ctx: &egui::Context) {
+    let primary = egui::PointerButton::Primary;
+    let (releases, clicked, same_spot, pos, now) = ctx.input(|i| {
+        let releases = i
+            .raw
+            .events
+            .iter()
+            .filter(|e| matches!(e, egui::Event::PointerButton { button, pressed: false, .. } if *button == primary))
+            .count();
+        let same_spot = i.pointer.button_double_clicked(primary) || i.pointer.button_triple_clicked(primary);
+        (releases, i.pointer.button_clicked(primary), same_spot, i.pointer.interact_pos(), i.time)
+    });
+    let (delay, dist) = ctx.options(|o| (o.input_options.max_double_click_delay, o.input_options.max_click_dist));
+    let mut clicks: Clicks = ctx.data(|d| d.get_temp(clicks_id())).unwrap_or_default();
+    clicks.double = false;
+    if clicked {
+        let pos = pos.unwrap_or(Pos2::ZERO);
+        // Beide Klicks im selben Bild (das Programm war kurz beschäftigt): egui hat dann nur die Stelle geprüft.
+        let both_now = releases >= 2 && same_spot;
+        clicks.double = both_now || clicks.first.is_some_and(|(t, p)| now - t < delay && p.distance(pos) < dist);
+        clicks.first = if clicks.double { None } else { Some((now, pos)) };
+    } else if releases > 0 {
+        // Losgelassen nach einem Ziehen: kein Klick, die Zählung beginnt von vorn.
+        clicks.first = None;
+    }
+    ctx.data_mut(|d| d.insert_temp(clicks_id(), clicks));
+}
+
+/// Wurde dieses Element in diesem Bild doppelt angeklickt? Ersetzt `Response::double_clicked` (siehe [`Clicks`]).
+pub fn double_clicked(resp: &Response) -> bool {
+    resp.clicked_by(egui::PointerButton::Primary)
+        && resp.ctx.data(|d| d.get_temp::<Clicks>(clicks_id())).is_some_and(|c| c.double)
+}
+
 /// Einzeilig, bei Platzmangel mit „…" gekürzt.
 pub fn elided(painter: &Painter, text: &str, font: FontId, color: Color32, max_width: f32) -> Arc<Galley> {
     let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);

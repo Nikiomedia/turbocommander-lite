@@ -2,6 +2,18 @@
 
 All notable changes to TurboCommander Lite are listed here.
 
+## 0.3.1 – 2026-11-30
+
+### Fixed
+- **Double-click** sometimes started renaming or did nothing at all instead of opening the item. It happened
+  whenever there had been another click within about a second before: selecting the item first, opening the
+  previous folder, pressing a button. The user interface library then counted the double-click as a triple-click
+  and reported no double-click, so the program saw a single click, which on the name of the selected item starts
+  renaming. TurboCommander Lite now recognises double-clicks itself, the way Windows does: only the time and
+  distance to the previous click count (using the double-click speed set in Windows), and after a double-click
+  counting starts over. This applies to the file list, the thumbnail view and the other places that react to a
+  double-click (fitting a column to its content, resetting the dividers and the thumbnail size).
+
 ## 0.3.0 – 2026-11-26
 
 First edition of **TurboCommander Lite**, the free edition of TurboCommander, based on TurboCommander 0.3.0.

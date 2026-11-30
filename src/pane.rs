@@ -19,7 +19,7 @@ use crate::tf;
 use crate::theme::{self, Palette};
 use crate::util::{NameFilter, fmt_size, fmt_time, fold_key, split_ext};
 use crate::vfs::{self, Bus, Entry, Listing, Location, Msg, SortKey, sort_entries};
-use crate::widgets::{draw_text, icon_button, menu_begin, menu_caption, menu_item, menu_separator, progress_bar, text_width};
+use crate::widgets::{double_clicked, draw_text, icon_button, menu_begin, menu_caption, menu_item, menu_separator, progress_bar, text_width};
 use crate::{search, win};
 
 pub const TAB_H: f32 = 32.0;
@@ -1441,7 +1441,7 @@ fn split_for_preview(ui: &mut Ui, area: Rect, cx: &mut PaneCx) -> (Rect, Option<
             cx.env.cfg.preview_split = (wanted / total).clamp(0.15, 0.85);
         }
     }
-    if resp.double_clicked() {
+    if double_clicked(&resp) {
         cx.env.cfg.preview_split = DEFAULT;
     }
     (list, Some(view_r))
@@ -2361,7 +2361,7 @@ impl Pane {
                 if resp.dragged() {
                     *width = (*width - resp.drag_delta().x).clamp(COL_MIN, COL_MAX);
                 }
-                if resp.double_clicked() {
+                if double_clicked(&resp) {
                     fit.push(col);
                 }
                 resp.on_hover_text(t(
@@ -2548,7 +2548,7 @@ impl Pane {
                             if pressed && resp.contains_pointer() {
                                 events.push(RowEvent::Press(row, pointer.is_some_and(|pos| name_r.contains(pos))));
                             }
-                            if resp.double_clicked() {
+                            if double_clicked(&resp) {
                                 events.push(RowEvent::Open(row));
                             } else if resp.clicked() {
                                 events.push(RowEvent::Click(row));
@@ -2689,7 +2689,7 @@ impl Pane {
                         });
                         events.push(RowEvent::Press(row, on_label));
                     }
-                    if resp.double_clicked() {
+                    if double_clicked(&resp) {
                         events.push(RowEvent::Open(row));
                     } else if resp.clicked() {
                         events.push(RowEvent::Click(row));
@@ -3311,7 +3311,7 @@ impl Pane {
                     *size = (THUMB_MIN + part * (THUMB_MAX - THUMB_MIN)).round();
                 }
             }
-            if grab.double_clicked() {
+            if double_clicked(&grab) {
                 *size = THUMB_DEFAULT;
             }
             let active = grab.hovered() || grab.dragged();
