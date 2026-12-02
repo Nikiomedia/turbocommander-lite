@@ -643,6 +643,60 @@ pub fn reveal_in_explorer(path: &Path) {
         .spawn();
 }
 
+/// Wohin eine Verknüpfung führt: bei `.lnk` der Pfad des Ziels, bei `.url` die Adresse. Die Datei wird dafür
+/// gelesen – bei Cloud-Dateien, die nur online liegen, darf der Aufrufer das nicht verlangen (sie würden geholt).
+pub fn shortcut_target(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "url" => url_target(path),
+        "lnk" => link_target(path),
+        _ => None,
+    }
+}
+
+/// Internetverknüpfungen sind kleine INI-Dateien mit einer Zeile `URL=…`.
+fn url_target(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut bytes).ok()?;
+    String::from_utf8_lossy(&bytes).lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        let value = value.trim();
+        (key.trim().eq_ignore_ascii_case("url") && !value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+fn link_target(path: &Path) -> Option<String> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
+        STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{GPFIDL_DEFAULT, IShellLinkW, SHGetPathFromIDListEx, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+    let file = wide_path(path);
+    unsafe {
+        // Im Hauptfenster läuft COM schon (Ziehen und Ablegen); dann zählt dieser Aufruf nur mit.
+        let own = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let target = (|| {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            link.cast::<IPersistFile>().ok()?.Load(PCWSTR(file.as_ptr()), STGM_READ).ok()?;
+            // Ohne `Resolve`: kein Suchen nach verschobenen Zielen, keine Wartezeit bei Netzwerkpfaden.
+            let list = link.GetIDList().ok()?;
+            if list.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 4096];
+            let found = SHGetPathFromIDListEx(list, &mut buf, GPFIDL_DEFAULT).as_bool();
+            CoTaskMemFree(list as *const c_void);
+            Some(from_wide_buf(&buf)).filter(|target| found && !target.is_empty())
+        })();
+        if own {
+            CoUninitialize();
+        }
+        target
+    }
+}
+
 /// Typname wie im Explorer („PNG-Datei", „Dateiordner"). Nur die Endung zählt.
 pub fn type_name(ext: &str, is_dir: bool) -> String {
     use crate::lang::t;

@@ -33,6 +33,9 @@ see [Lite and full version](#lite-and-full-version). It is available to supporte
   tab. <kbd>Ctrl</kbd>+mouse wheel or the slider in the status bar changes the thumbnail size.
 - **Columns of your choice** – right-click the column header to choose size, type and date and drag them into the
   order you like.
+- **Info under the mouse** appears when the mouse rests on a file or folder for a moment. It shows the full name,
+  type, exact size, the modified and created dates, the address of `.url` files and the target of `.lnk` shortcuts.
+  It goes away as soon as the mouse moves on and can be switched off in the menu.
 - **Search as you type** – filter the current folder instantly or search through all subfolders (<kbd>Ctrl</kbd>+<kbd>F</kbd>).
 - **Folder sizes on demand** (<kbd>Space</kbd>), empty folders are shown dimmed.
 - **Drag & drop everywhere** – between panes, onto folders, from Explorer, and out into other programs. A link

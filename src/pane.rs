@@ -102,6 +102,8 @@ pub enum Cmd {
     /// In Cloud-Ordnern: den Platz der gewählten Dateien freigeben (sie bleiben online)
     CloudFree,
     ToggleHidden,
+    /// Angaben zur Datei unter der Maus ein- oder ausschalten
+    ToggleHoverInfo,
     /// Liste oder Rasteransicht mit Miniaturen
     ToggleGrid,
     QuickView,
@@ -264,6 +266,40 @@ pub struct Tab {
     /// Während die Miniaturgröße geändert wird: der Eintrag, der dabei oben stehen bleibt, und der Zeitpunkt der
     /// letzten Änderung
     zoom_anchor: Option<(usize, f64)>,
+    /// Gerade eingeblendete Angaben zu einem Eintrag: sein Index in `entries` und die Stelle der Maus beim Einblenden
+    tip: Option<(usize, Pos2)>,
+    /// Erst nach einer Mausbewegung erscheint wieder eine Einblendung – nicht schon nach Tippen, Klicken, Scrollen.
+    tip_armed: bool,
+    /// Was für die Einblendung von der Platte gelesen wurde: Pfad und Änderungszeit der Datei, dazu die Angaben
+    tip_extra: Option<(PathBuf, Option<i64>, TipExtra)>,
+}
+
+/// So lange muss die Maus über einem Eintrag ruhen, bis Angaben zu ihm erscheinen (Sekunden)
+const TIP_DELAY: f32 = 0.6;
+/// Bewegt sich die Maus weiter als so viele Punkte von der Stelle weg, verschwindet die Einblendung wieder.
+const TIP_SLACK: f32 = 14.0;
+/// Größte Breite der Einblendung
+const TIP_W: f32 = 430.0;
+
+/// Angaben für die Einblendung, die nicht in der Liste stehen und einmal von der Platte gelesen werden
+struct TipExtra {
+    created: Option<i64>,
+    readonly: bool,
+    /// Ziel einer Verknüpfung (`.lnk`) oder Adresse einer Internetverknüpfung (`.url`)
+    target: Option<String>,
+}
+
+impl TipExtra {
+    fn read(path: &std::path::Path, e: &Entry) -> Self {
+        let meta = std::fs::metadata(path).ok();
+        let created = meta.as_ref().and_then(|m| m.created().ok()).and_then(|time| {
+            time.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64)
+        });
+        let readonly = meta.is_some_and(|m| m.permissions().readonly() && !m.is_dir());
+        // Liegt der Inhalt nur in der Cloud, holte das Lesen die ganze Datei herunter.
+        let target = if e.is_dir || e.cloud == vfs::Cloud::Online { None } else { win::shortcut_target(path) };
+        Self { created, readonly, target }
+    }
 }
 
 /// Höhe der Überschrift über einer Gruppe
@@ -492,6 +528,9 @@ impl Tab {
             reveal_pending: false,
             thumb_seen: 0.0,
             zoom_anchor: None,
+            tip: None,
+            tip_armed: false,
+            tip_extra: None,
             id: next_id(),
             loc,
             entries: Vec::new(),
@@ -2518,6 +2557,8 @@ impl Pane {
         let interactive = cx.interactive;
         let tab_ref = &*tab;
         let content_h = tab_ref.content_height();
+        // Eintrag unter der Maus (Index in `entries`) – für die Einblendung mit Angaben zu ihm
+        let mut hovered: Option<(usize, egui::Response)> = None;
         let out = area.show_viewport(&mut child, |ui, viewport| {
             let width = ui.available_width();
             // Der ganze Inhalt gibt die Höhe vor; gezeichnet werden nur die Zeilen im Bild, jede an ihrer Stelle.
@@ -2540,6 +2581,9 @@ impl Pane {
                         let e = &tab_ref.entries[ei];
                         let r = Rect::from_min_size(Pos2::new(line_r.left() + 4.0 + col as f32 * tile_w, line_r.top()), Vec2::new(tile_w, tile_h));
                         let resp = ui.interact(r, Id::new((tab_id, "row", ei)), Sense::click_and_drag());
+                        if resp.hovered() {
+                            hovered = Some((ei, resp.clone()));
+                        }
                         let tile = r.shrink2(Vec2::new(3.0, 2.0));
                         let picture = Rect::from_center_size(Pos2::new(tile.center().x, tile.top() + 6.0 + thumb * 0.5), Vec2::splat(thumb));
                         let label = if e.is_parent { t("Übergeordneter Ordner", "Parent folder") } else { e.name.as_str() };
@@ -2679,6 +2723,9 @@ impl Pane {
                 let e = &tab_ref.entries[ei];
                 let r = Rect::from_min_size(Pos2::new(left, origin + line.top), Vec2::new(width, ROW_H));
                 let resp = ui.interact(r, Id::new((tab_id, "row", ei)), Sense::click_and_drag());
+                if resp.hovered() {
+                    hovered = Some((ei, resp.clone()));
+                }
                 let marked = tab_ref.marked[ei];
                 let is_cursor = row == tab_ref.cursor && !tab_ref.unselected;
 
@@ -3101,6 +3148,68 @@ impl Pane {
         }
         bg.context_menu(|ui| background_menu(ui, p, &info, cx.env.cfg.show_hidden, &mut menu_cmds));
 
+        // ---- Angaben zum Eintrag unter der Maus, sobald sie kurz darüber ruht. Wie im Explorer verschwinden sie, wenn
+        // die Maus weiterzieht, und kommen nach Tippen, Klicken oder Scrollen erst nach einer Mausbewegung wieder.
+        let (moved, disturbed, resting) = ui.input(|i| {
+            let typed = i.events.iter().any(|ev| {
+                matches!(ev, egui::Event::Key { pressed: true, .. } | egui::Event::Text(_) | egui::Event::MouseWheel { .. })
+            });
+            (i.pointer.delta() != Vec2::ZERO, typed || i.pointer.any_down(), i.pointer.time_since_last_movement())
+        });
+        if disturbed {
+            tab.tip_armed = false;
+        } else if moved {
+            tab.tip_armed = true;
+        }
+        let wanted = hovered.filter(|(ei, _)| {
+            tab.tip_armed
+                && cx.env.cfg.hover_info
+                && cx.interactive
+                && !popup_open
+                && !dragging
+                && tab.band.is_none()
+                && tab.rename.is_none()
+                && mode != ColMode::Drives
+                && tab.entries.get(*ei).is_some_and(|e| !e.is_parent)
+        });
+        let mut tip_shown = None;
+        if let (Some((ei, resp)), Some(pos)) = (wanted, pointer) {
+            // Steht die Einblendung schon, bleibt sie an ihrem Platz, solange die Maus in der Nähe bleibt.
+            let keep = tab.tip.filter(|(tip_ei, at)| *tip_ei == ei && at.distance(pos) < TIP_SLACK).map(|(_, at)| at);
+            match keep.or((resting >= TIP_DELAY).then_some(pos)) {
+                Some(at) => {
+                    // Was nicht in der Liste steht (Erstellt, Schreibschutz, Ziel), wird einmal je Datei gelesen.
+                    let e = &tab.entries[ei];
+                    let path = tab.entry_dir(e).local_path().map(|dir| dir.join(&e.name));
+                    let local = path.is_some();
+                    // Programme und Verknüpfungen mit ihrem eigenen Symbol, wie in der Liste
+                    let own_icon = path
+                        .clone()
+                        .filter(|_| !e.is_dir && crate::shellicon::has_own_icon(e.ext()))
+                        .and_then(|path| cx.icons.get(path, e.modified, icon_px));
+                    if let Some(path) = path {
+                        let fresh = tab.tip_extra.as_ref().is_some_and(|(seen, modified, _)| *seen == path && *modified == e.modified);
+                        if !fresh {
+                            let extra = TipExtra::read(&path, e);
+                            tab.tip_extra = Some((path, e.modified, extra));
+                        }
+                    }
+                    let tab_ref = &*tab;
+                    let e = &tab_ref.entries[ei];
+                    let extra = tab_ref.tip_extra.as_ref().filter(|_| local).map(|(_, _, extra)| extra);
+                    let facts = tip_facts(tab_ref, e, extra, mode, cx.types, cx.today);
+                    // Unter der Spitze des Mauszeigers, nicht von ihm verdeckt
+                    let mut tip = egui::Tooltip::for_enabled(&resp).gap(22.0);
+                    tip.popup = tip.popup.at_position(at);
+                    if tip.show(|ui| tip_ui(ui, p, e, own_icon, &facts)).is_some() {
+                        tip_shown = Some((ei, at));
+                    }
+                }
+                None => ui.ctx().request_repaint_after_secs(TIP_DELAY - resting),
+            }
+        }
+        tab.tip = tip_shown;
+
         // ---- Zustände ohne Zeilen
         let painter = ui.painter_at(rect);
         let center = rect.center();
@@ -3230,12 +3339,7 @@ impl Pane {
                     None => {}
                 }
             } else {
-                let bytes = crate::util::fmt_thousands(e.size);
-                parts.push(if e.size < 1024 {
-                    tf!("{bytes} Bytes", "{bytes} bytes")
-                } else {
-                    tf!("{} ({bytes} Bytes)", "{} ({bytes} bytes)", fmt_size(e.size))
-                });
+                parts.push(exact_size(e.size));
             }
             if let Some(modified) = e.modified {
                 parts.push(fmt_time(modified, today));
@@ -3417,6 +3521,117 @@ fn group_title(ui: &Ui, rect: Rect, title: &str, count: usize, p: &Palette) {
     let from = rect.left() + 30.0 + width + note_w;
     if from < rect.right() - 12.0 {
         painter.hline(from..=rect.right() - 12.0, y + 1.0, Stroke::new(1.0, p.border_soft));
+    }
+}
+
+/// Größe einer Datei mit der genauen Zahl der Bytes: „1,2 MB (1.234.567 Bytes)", unter 1 KB nur die Bytes.
+fn exact_size(size: u64) -> String {
+    let bytes = crate::util::fmt_thousands(size);
+    if size < 1024 { tf!("{bytes} Bytes", "{bytes} bytes") } else { tf!("{} ({bytes} Bytes)", "{} ({bytes} bytes)", fmt_size(size)) }
+}
+
+/// Die Zeilen der Einblendung über einem Eintrag: (Bezeichnung, Wert), nur was es zu sagen gibt.
+fn tip_facts(
+    tab: &Tab,
+    e: &Entry,
+    extra: Option<&TipExtra>,
+    mode: ColMode,
+    types: &mut HashMap<String, String>,
+    today: chrono::NaiveDate,
+) -> Vec<(&'static str, String)> {
+    let mut facts = Vec::new();
+    let key = if e.is_dir { "\u{0}dir" } else { e.ext() };
+    if !types.contains_key(key) {
+        types.insert(key.to_owned(), win::type_name(e.ext(), e.is_dir));
+    }
+    facts.push((t("Typ", "Type"), types[key].clone()));
+    let size = if e.is_dir {
+        match tab.sizes.get(&e.name) {
+            Some(s) if s.done => Some(exact_size(s.size)),
+            Some(s) => Some(format!("{} …", fmt_size(s.size))),
+            None => None,
+        }
+    } else {
+        Some(exact_size(e.size))
+    };
+    if let Some(size) = size {
+        facts.push((t("Größe", "Size"), size));
+    }
+    if e.is_dir && tab.search.is_none() && tab.empty_dirs.contains(&e.name) {
+        facts.push((t("Inhalt", "Contents"), t("Leer", "Empty").to_owned()));
+    }
+    if let Some(modified) = e.modified {
+        let label = if tab.loc == Location::RecycleBin { t("Gelöscht", "Deleted") } else { t("Geändert", "Modified") };
+        facts.push((label, fmt_time(modified, today)));
+    }
+    if let Some(created) = extra.and_then(|extra| extra.created) {
+        facts.push((t("Erstellt", "Created"), fmt_time(created, today)));
+    }
+    if let Some(target) = extra.and_then(|extra| extra.target.as_ref()) {
+        let label = if e.ext() == "url" { t("Adresse", "Address") } else { t("Ziel", "Target") };
+        facts.push((label, target.clone()));
+    }
+    // Wo der Eintrag liegt, wenn das nicht der Ordner des Tabs ist
+    match (&tab.loc, &e.note) {
+        (Location::RecycleBin, Some(from)) => facts.push((t("Gelöscht aus", "Deleted from"), from.to_string())),
+        _ if mode == ColMode::Search => facts.push((t("Ordner", "Folder"), tab.entry_dir(e).display())),
+        _ => {}
+    }
+    let mut flags = Vec::new();
+    if e.hidden {
+        flags.push(t("Versteckt", "Hidden"));
+    }
+    if extra.is_some_and(|extra| extra.readonly) {
+        flags.push(t("Schreibgeschützt", "Read-only"));
+    }
+    match e.cloud {
+        vfs::Cloud::Online => flags.push(t("Nur online", "Online only")),
+        vfs::Cloud::Pinned => flags.push(t("Immer auf diesem PC", "Always on this PC")),
+        vfs::Cloud::Unknown if tab.in_cloud && mode == ColMode::Normal && !e.is_dir => flags.push(t("Auf diesem PC", "On this PC")),
+        vfs::Cloud::Unknown => {}
+    }
+    if !flags.is_empty() {
+        facts.push((t("Attribute", "Attributes"), flags.join("  ·  ")));
+    }
+    facts
+}
+
+/// Die Einblendung selbst: oben Symbol und vollständiger Name, darunter die Angaben in zwei Spalten.
+fn tip_ui(ui: &mut Ui, p: &Palette, e: &Entry, own_icon: Option<egui::TextureId>, facts: &[(&'static str, String)]) {
+    let painter = ui.painter().clone();
+    let layout = |text: &str, font: egui::FontId, width: f32, rows: usize| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, p.text, width);
+        job.wrap.max_rows = rows;
+        painter.layout_job(job)
+    };
+    ui.spacing_mut().item_spacing = Vec2::new(0.0, 3.0);
+    let indent = 26.0;
+    let cat = icons::category(e);
+    let (glyph, filled) = icons::glyph(cat);
+    let name = layout(&e.name, theme::semibold(13.5), TIP_W - indent, 4);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(indent + name.size().x, name.size().y.max(20.0)), Sense::hover());
+    let spot = Pos2::new(r.left() + 9.0, r.top() + 10.0);
+    match own_icon {
+        Some(texture) => {
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(texture, Rect::from_center_size(spot, Vec2::splat(16.0)), uv, egui::Color32::WHITE);
+        }
+        None => {
+            let font = if filled { theme::icon_fill(17.0) } else { theme::font(17.0) };
+            painter.text(spot, Align2::CENTER_CENTER, glyph, font, icons::color(cat, p));
+        }
+    }
+    painter.galley(Pos2::new(r.left() + indent, r.top() + (r.height() - name.size().y) * 0.5), name, p.text);
+    ui.add_space(5.0);
+
+    let (label_font, value_font) = (theme::font(12.0), theme::font(12.5));
+    let label_w = facts.iter().map(|(label, _)| text_width(ui, label, label_font.clone())).fold(0.0, f32::max);
+    let value_x = indent + label_w + 12.0;
+    for (label, value) in facts {
+        let galley = layout(value, value_font.clone(), TIP_W - value_x, 3);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(value_x + galley.size().x, galley.size().y), Sense::hover());
+        painter.text(Pos2::new(r.left() + indent, r.top() + 1.0), Align2::LEFT_TOP, *label, label_font.clone(), p.text_faint);
+        painter.galley(Pos2::new(r.left() + value_x, r.top()), galley, p.text);
     }
 }
 

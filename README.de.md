@@ -36,6 +36,10 @@ Ordner vergleichen und mehr – siehe [Lite und Vollversion](#lite-und-vollversi
   Liste, je Tab einstellbar. <kbd>Strg</kbd>+Mausrad oder der Regler in der Statuszeile ändert die Größe.
 - **Spalten nach Wahl** – ein Rechtsklick auf den Spaltenkopf legt fest, ob Größe, Typ und Datum gezeigt werden; die
   Spalten lassen sich in die gewünschte Reihenfolge ziehen.
+- **Infos unter der Maus** erscheinen, wenn die Maus kurz über einer Datei oder einem Ordner ruht. Sie zeigen den
+  vollständigen Namen, Typ, genaue Größe, Änderungs- und Erstelldatum, die Adresse von `.url`-Dateien und das Ziel
+  von `.lnk`-Verknüpfungen. Sobald die Maus weiterzieht, verschwinden sie wieder, und im Menü lassen sie sich
+  abschalten.
 - **Suchen beim Tippen** – den aktuellen Ordner sofort filtern oder alle Unterordner durchsuchen (<kbd>Strg</kbd>+<kbd>F</kbd>).
 - **Ordnergrößen auf Wunsch** (<kbd>Leertaste</kbd>), leere Ordner erscheinen leicht ausgegraut.
 - **Ziehen und Ablegen überall** – zwischen den Fenstern, auf Ordner, aus dem Explorer und hinaus in andere Programme.

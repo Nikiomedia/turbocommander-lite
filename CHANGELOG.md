@@ -2,6 +2,18 @@
 
 All notable changes to TurboCommander Lite are listed here.
 
+## 0.3.3 – 2026-12-02
+
+### New
+- **Info under the mouse**: When the mouse rests on a file or folder for a moment, a small panel below the pointer
+  shows what there is to know about it. It lists the full name (handy in the thumbnail view, where long names are
+  cut off), the type, the size with the exact number of bytes, the modified and created dates, the address of an
+  internet shortcut (`.url`), the target of a shortcut (`.lnk`), the folder of a search result or the original
+  folder of an item in the Recycle Bin, and attributes such as read-only, hidden or online only. The panel goes
+  away as soon as the mouse moves on. After typing, clicking or scrolling it only comes back once the mouse has
+  moved, so it never covers the list while you work with the keyboard. It can be switched off in the menu (*Hide
+  info under the mouse*).
+
 ## 0.3.2 – 2026-11-30
 
 ### New

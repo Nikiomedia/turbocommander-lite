@@ -1201,6 +1201,10 @@ impl App {
                 self.reload_where(|_| true, None);
                 self.save_config();
             }
+            Cmd::ToggleHoverInfo => {
+                self.cfg.hover_info = !self.cfg.hover_info;
+                self.save_config();
+            }
             Cmd::QuickView => self.cfg.quick_view[self.active] = !self.cfg.quick_view[self.active],
             Cmd::ToggleLayout => {
                 self.cfg.stacked = !self.cfg.stacked;
@@ -1468,6 +1472,17 @@ impl App {
                 },
                 &key("Strg+B"),
                 Cmd::ToggleGrid,
+            );
+            item(
+                ui,
+                icons::INFO,
+                if self.cfg.hover_info {
+                    t("Infos unter der Maus ausblenden", "Hide info under the mouse")
+                } else {
+                    t("Infos unter der Maus anzeigen", "Show info under the mouse")
+                },
+                "",
+                Cmd::ToggleHoverInfo,
             );
             menu_separator(ui, p);
             item(ui, icons::CHECK_SQUARE, t("Rückfragen …", "Confirmations …"), "", Cmd::Asking);

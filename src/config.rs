@@ -77,6 +77,8 @@ pub struct Config {
     pub columns: Vec<Col>,
     /// Übertragungen auf demselben Laufwerk nacheinander ausführen statt gleichzeitig
     pub transfers_serial: bool,
+    /// Verweilt die Maus kurz über einer Datei, erscheinen Angaben zu ihr (Typ, Größe, Daten, Ziel einer Verknüpfung)
+    pub hover_info: bool,
     /// Zuletzt im Netzwerk gefundene Computer – damit „Netzwerk" sofort etwas zeigt, während die Suche läuft.
     pub known_computers: Vec<String>,
     /// Sprache der Oberfläche; `None` = wie Windows
@@ -125,6 +127,7 @@ impl Default for Config {
             col_date: 138.0,
             columns: vec![Col::Size, Col::Kind, Col::Date],
             transfers_serial: true,
+            hover_info: true,
             known_computers: Vec::new(),
             thumb_size: crate::pane::THUMB_DEFAULT,
             ask_before_copy: true,
