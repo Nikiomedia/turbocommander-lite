@@ -2,6 +2,12 @@
 
 All notable changes to TurboCommander Lite are listed here.
 
+## 0.3.4 – 2026-12-22
+
+### Fixed
+- Renaming by clicking the name of a selected file again now starts by itself after the short pause. Before, the
+  input field only appeared once the mouse was moved.
+
 ## 0.3.3 – 2026-12-02
 
 ### New

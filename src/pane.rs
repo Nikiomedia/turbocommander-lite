@@ -3133,6 +3133,9 @@ impl Pane {
             } else if now >= due {
                 tab.rename_due = None;
                 tab.start_rename();
+                // Die Zeilen dieses Bildes stehen schon, das Eingabefeld erscheint erst im nächsten. Ohne diese Bitte
+                // käme das erst mit der nächsten Mausbewegung.
+                ui.ctx().request_repaint();
             } else {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(due - now));
             }
