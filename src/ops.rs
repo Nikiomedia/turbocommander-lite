@@ -70,6 +70,10 @@ impl Undo {
     pub fn count(&self) -> usize {
         match self {
             Undo::Copied { files, .. } => files.len(),
+            // Kamen nur leere Ordner mit, zählen die.
+            Undo::Moved { files, dirs, whole, .. } if files.is_empty() && whole.is_empty() => {
+                dirs.iter().filter(|dir| !dirs.iter().any(|other| rel_parent(other).0 == dir.as_str())).count()
+            }
             Undo::Moved { files, whole, .. } => files.len() + whole.len(),
             Undo::Trashed { paths, .. } => paths.len(),
         }
@@ -105,8 +109,8 @@ impl Undo {
                 });
                 out.extend(replaced_note(*replaced, ("überschrieben", "overwritten")));
             }
-            Undo::Moved { from, files, whole, replaced, .. } => {
-                let (n, place) = (files.len() + whole.len(), from.display());
+            Undo::Moved { from, replaced, .. } => {
+                let (n, place) = (self.count(), from.display());
                 out.push(if n == 1 {
                     tf!("Der verschobene Eintrag kommt zurück nach „{place}\".", "The moved item returns to “{place}”.")
                 } else {
@@ -146,11 +150,24 @@ struct Trace {
     dirs: Vec<String>,
     /// Beim Verschieben als Ganzes umgehängte Einträge
     whole: Vec<String>,
+    /// Beim Verschieben: Verknüpfungen auf Ordner, die an der Quelle noch stehen
+    links: HashSet<String>,
 }
 
 impl Trace {
     /// Hält fest, was sich zurücknehmen lässt – auch nach einem Abbruch für den erledigten Teil.
-    fn record(self, from: &Location, to: &Location, mv: bool, shared: &JobShared) {
+    fn record(mut self, from: &Location, to: &Location, mv: bool, shared: &JobShared) {
+        if mv && !self.links.is_empty() {
+            // Steht eine Verknüpfung noch, liegt ihr Inhalt an beiden Orten: das war dann ein Kopieren.
+            let links = std::mem::take(&mut self.links);
+            let behind = |rel: &str| links.contains(rel.split('/').next().unwrap_or_default());
+            let (files, rest) = std::mem::take(&mut self.files).into_iter().partition(|(file, _)| behind(&file.from));
+            let (dirs, others) = std::mem::take(&mut self.dirs).into_iter().partition(|dir| behind(dir));
+            (self.files, self.dirs) = (rest, others);
+            self.record(from, to, true, shared);
+            Trace { files, dirs, ..Trace::default() }.record(from, to, false, shared);
+            return;
+        }
         if self.files.is_empty() && self.dirs.is_empty() && self.whole.is_empty() {
             return;
         }
@@ -196,8 +213,6 @@ pub struct JobShared {
     pub cancel: AtomicBool,
     /// Angehalten: der Auftrag wartet an der nächsten passenden Stelle, bis es weitergeht.
     pub paused: AtomicBool,
-    /// Fortsetzung eines früheren Laufs: was im Ziel schon in voller Größe liegt, wird übersprungen.
-    resume: AtomicBool,
     pub current: Mutex<String>,
     pub errors: Mutex<Vec<String>>,
     /// Dateien, an denen etwas gescheitert ist, womöglich weil ein anderes Programm sie offen hält
@@ -298,12 +313,12 @@ pub struct Job {
     pub quiet: bool,
     /// Wartet in der Schlange, bis eine andere Übertragung fertig ist
     pub waiting: bool,
-    /// Der Auftrag selbst: für wartende Aufträge und um nach einem Abbruch fortzusetzen
+    /// Der Auftrag selbst: wartende Aufträge starten erst später
     request: Request,
 }
 
 impl Job {
-    /// Kopieren, Verschieben oder Abgleichen – das, was sich fortsetzen lässt
+    /// Kopieren oder Verschieben
     pub fn is_transfer(&self) -> bool {
         self.request.is_transfer()
     }
@@ -363,16 +378,10 @@ impl Default for Jobs {
 
 impl Jobs {
     pub fn start(&mut self, req: Request, bus: &Bus) -> u64 {
-        self.enqueue(req, false, bus)
-    }
-
-    /// `resume`: Fortsetzung eines abgebrochenen Auftrags – was im Ziel schon vollständig liegt, wird übersprungen.
-    fn enqueue(&mut self, req: Request, resume: bool, bus: &Bus) -> u64 {
         self.next += 1;
         let id = self.next;
         let shared = Arc::new(JobShared::default());
         shared.scanning.store(true, Relaxed);
-        shared.resume.store(resume, Relaxed);
         let count = |n: usize| if n == 1 { t("1 Element", "1 item").to_owned() } else { tf!("{n} Elemente", "{n} items") };
         let (title, touched, quiet) = match &req {
             Request::Transfer { sources, dest, mv } => {
@@ -525,6 +534,21 @@ struct Item {
     is_dir: bool,
     size: u64,
     modified: Option<i64>,
+    /// Eine Verknüpfung auf einen Ordner: beim Verschieben verschwindet an der Quelle nur sie.
+    link: bool,
+    /// Liegt hinter einer Verknüpfung. Beim Verschieben kommt der Inhalt mit, an der Quelle bleibt er unberührt, denn er
+    /// gehört zu einem anderen Ordner.
+    behind: bool,
+}
+
+impl Item {
+    fn file(src: ItemSrc, rel: String, size: u64, modified: Option<i64>) -> Self {
+        Self { src, rel, is_dir: false, size, modified, link: false, behind: false }
+    }
+
+    fn dir(src: ItemSrc, rel: String) -> Self {
+        Self { is_dir: true, ..Self::file(src, rel, 0, None) }
+    }
 }
 
 enum SrcFs {
@@ -552,24 +576,22 @@ impl SrcFs {
         }
     }
 
-    /// Erweitert eine Quelle zu allen enthaltenen Ordnern und Dateien (Ordner vor Inhalt).
-    fn plan(&mut self, source: &Source, out: &mut Vec<Item>, shared: &JobShared) -> Result<(), String> {
+    /// Erweitert eine Quelle zu allen enthaltenen Ordnern und Dateien (Ordner vor Inhalt). `unread`: Ordner, die dabei
+    /// nicht zu lesen waren oder die an ihrem Platz bleiben.
+    fn plan(&mut self, source: &Source, mv: bool, out: &mut Vec<Item>, unread: &mut Vec<String>, shared: &JobShared) -> Result<(), String> {
         let top = source.name.clone();
         let result = match (&mut *self, &source.dir) {
             (SrcFs::Local, Location::Local(dir)) => {
                 let path = dir.join(&source.name);
                 if !source.is_dir {
                     let meta = fs::metadata(&path).ok();
-                    out.push(Item {
-                        src: ItemSrc::Local(path),
-                        rel: top,
-                        is_dir: false,
-                        size: meta.as_ref().map_or(source.size, |m| m.len()),
-                        modified: meta.as_ref().and_then(|m| m.modified().ok()).map(crate::util::system_time_secs),
-                    });
+                    let size = meta.as_ref().map_or(source.size, |m| m.len());
+                    let modified = meta.as_ref().and_then(|m| m.modified().ok()).map(crate::util::system_time_secs);
+                    out.push(Item::file(ItemSrc::Local(path), top, size, modified));
                     return Ok(());
                 }
-                out.push(Item { src: ItemSrc::Local(path.clone()), rel: top.clone(), is_dir: true, size: 0, modified: None });
+                let link = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink());
+                out.push(Item { link, ..Item::dir(ItemSrc::Local(path.clone()), top.clone()) });
                 let mut stack = vec![(path, top)];
                 while let Some((dir_path, rel)) = stack.pop() {
                     if shared.cancelled() {
@@ -577,6 +599,7 @@ impl SrcFs {
                     }
                     let Ok(rd) = fs::read_dir(&dir_path) else {
                         shared.error(tf!("{}: Ordner nicht lesbar", "{}: cannot read folder", dir_path.display()));
+                        unread.push(rel);
                         continue;
                     };
                     for e in rd.flatten() {
@@ -586,16 +609,26 @@ impl SrcFs {
                         use std::os::windows::fs::MetadataExt;
                         let attrs = meta.file_attributes();
                         let is_dir = attrs & 0x10 != 0;
-                        let reparse = attrs & 0x400 != 0;
-                        out.push(Item {
-                            src: ItemSrc::Local(e.path()),
-                            rel: child_rel.clone(),
-                            is_dir,
-                            size: if is_dir { 0 } else { meta.len() },
-                            modified: meta.modified().ok().filter(|_| !is_dir).map(crate::util::system_time_secs),
+                        // Genauer als das Attribut 0x400, das auch Ordner aus Cloudspeichern tragen können.
+                        let is_link = meta.file_type().is_symlink();
+                        // Verknüpfte Ordner (Junctions) nicht verfolgen: Gefahr von Endlosschleifen. Beim Verschieben bleiben
+                        // sie an ihrem Platz, statt ohne ihren Inhalt zu verschwinden.
+                        if is_dir && is_link && mv && !link {
+                            shared.error(tf!(
+                                "{child_rel}: Verknüpfung bleibt am alten Ort",
+                                "{child_rel}: link stays in its old place"
+                            ));
+                            unread.push(child_rel);
+                            continue;
+                        }
+                        let src = ItemSrc::Local(e.path());
+                        out.push(if is_dir {
+                            Item { behind: link, ..Item::dir(src, child_rel.clone()) }
+                        } else {
+                            let modified = meta.modified().ok().map(crate::util::system_time_secs);
+                            Item { behind: link, ..Item::file(src, child_rel.clone(), meta.len(), modified) }
                         });
-                        // Verknüpfte Ordner (Junctions) nicht verfolgen: Gefahr von Endlosschleifen.
-                        if is_dir && !reparse {
+                        if is_dir && !is_link {
                             stack.push((e.path(), child_rel));
                         }
                     }
@@ -616,7 +649,7 @@ impl SrcFs {
                         }
                         acc.push_str(part);
                         if dirs.insert(acc.clone()) {
-                            out.push(Item { src: ItemSrc::Zip(usize::MAX), rel: acc.clone(), is_dir: true, size: 0, modified: None });
+                            out.push(Item::dir(ItemSrc::Zip(usize::MAX), acc.clone()));
                         }
                     }
                 };
@@ -635,7 +668,7 @@ impl SrcFs {
                         if let Some(pos) = rel.rfind('/') {
                             add_dir(&rel[..pos], out, &mut dirs);
                         }
-                        out.push(Item { src: ItemSrc::Zip(it.index), rel, is_dir: false, size: it.size, modified: it.modified });
+                        out.push(Item::file(ItemSrc::Zip(it.index), rel, it.size, it.modified));
                     }
                 }
                 Ok(())
@@ -675,6 +708,7 @@ impl SrcFs {
         }
     }
 
+    /// Entfernt einen leeren Ordner oder eine Verknüpfung.
     fn remove_dir(&mut self, item: &Item, shared: &JobShared) -> Result<(), String> {
         match (self, &item.src) {
             (SrcFs::Local, ItemSrc::Local(path)) => fs::remove_dir(path).map_err(|e| {
@@ -801,6 +835,26 @@ fn is_inside(child: &Location, parent: &Location) -> bool {
     }
 }
 
+/// Durch welchen Eintrag von `dir` führt der Weg nach `dest`? Erkennt den Ordner auch dann, wenn er dort anders
+/// geschrieben ist. Den Zielordner muss es noch nicht geben.
+fn way_into(dest: &Location, dir: &Location) -> Option<PathBuf> {
+    let (Location::Local(dest), Location::Local(dir)) = (dest, dir) else { return None };
+    let real = dest.ancestors().find_map(|path| path.canonicalize().ok())?;
+    real.ancestors().find(|path| path.parent().is_some_and(|above| win::same_folder(above, dir))).map(Path::to_path_buf)
+}
+
+/// Bis auf Groß- und Kleinschreibung derselbe Ort? Fragt nicht auf der Platte nach, damit die Oberfläche nicht auf ein
+/// Netzlaufwerk warten muss, das gerade fehlt.
+pub fn looks_same(a: &Location, b: &Location) -> bool {
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    a == b || matches!((a, b), (Location::Local(a), Location::Local(b)) if lower(a) == lower(b))
+}
+
+/// Derselbe Ort? Ein Ordner auf der Platte kann verschieden geschrieben sein.
+fn same_place(a: &Location, b: &Location) -> bool {
+    a == b || matches!((a, b), (Location::Local(a), Location::Local(b)) if win::same_folder(a, b))
+}
+
 fn transfer(
     sources: Vec<Source>,
     dest: Location,
@@ -862,12 +916,27 @@ fn transfer_group(
         return Ok(());
     }
     let src_dir = sources[0].dir.clone();
-    let same_dir = src_dir == dest;
+    // Derselbe Ordner kann auch anders geschrieben sein. Beim Verschieben gingen sonst die leeren Ordner darin verloren:
+    // Im Ziel gibt es sie schon, also würden sie an der Quelle entfernt.
+    let same_dir = same_place(&src_dir, &dest);
     if same_dir && mv {
+        if src_dir != dest {
+            shared.error(tf!(
+                "„{}\" und „{}\" sind derselbe Ordner – nichts verschoben",
+                "“{}” and “{}” are the same folder – nothing moved",
+                src_dir.display(),
+                dest.display()
+            ));
+        }
         return Ok(());
     }
+    let entry = way_into(&dest, &src_dir);
+    let within = |s: &Source| {
+        let named = |path: &&PathBuf| path.file_name().is_some_and(|name| name.to_string_lossy().to_lowercase() == s.name.to_lowercase());
+        entry.as_ref().filter(named).is_some_and(|path| same_place(&s.location(), &Location::Local(path.clone())))
+    };
     for s in &sources {
-        if s.is_dir && is_inside(&dest, &s.location()) {
+        if s.is_dir && (is_inside(&dest, &s.location()) || within(s)) {
             return Err(tf!("Der Zielordner liegt innerhalb von „{}\".", "The destination folder is inside “{}”.", s.name));
         }
     }
@@ -897,10 +966,15 @@ fn transfer_group(
     }
 
     let mut src = SrcFs::open(&src_dir)?;
-    let mut plan = Vec::new();
+    let (mut plan, mut unread) = (Vec::new(), Vec::new());
     for s in &sources {
         shared.set_current(&s.name);
-        src.plan(s, &mut plan, shared)?;
+        src.plan(s, mv, &mut plan, &mut unread, shared)?;
+    }
+    if mv && plan.iter().any(|item| item.behind) {
+        // Zieht auch der Ordner um, auf den eine Verknüpfung zeigt, muss der Inhalt hinter ihr kopiert sein, bevor er an
+        // seinem wahren Ort verschwindet.
+        plan.sort_by_key(|item| if item.is_dir { 0 } else if item.behind { 1 } else { 2 });
     }
     shared.total_bytes.fetch_add(plan.iter().map(|i| i.size).sum(), Relaxed);
     shared.total_items.fetch_add(plan.len() as u64, Relaxed);
@@ -913,7 +987,6 @@ fn transfer_group(
         SkipAll,
     }
     let mut policy = Policy::Ask;
-    let resume = shared.resume.load(Relaxed);
     // Umbenannte Wurzeln (z. B. „Kopie" im selben Ordner): alter Präfix → neuer Präfix
     let mut renamed_roots: HashMap<String, String> = HashMap::new();
     let mut incomplete_dirs: HashSet<String> = HashSet::new();
@@ -927,6 +1000,13 @@ fn transfer_group(
             set.insert(acc.clone());
         }
     };
+    for rel in &unread {
+        mark_incomplete(rel, &mut incomplete_dirs);
+    }
+    // Ordner, die im Ziel über eine Verknüpfung wieder auf die Quelle führen, und alles darin
+    let mut resting: HashSet<String> = HashSet::new();
+    // Ordner, die es im Ziel schon gab
+    let mut standing: Vec<String> = Vec::new();
 
     for item in &plan {
         if !shared.keep_going() {
@@ -941,7 +1021,32 @@ fn transfer_group(
         };
         let is_top = !item.rel.contains('/');
 
+        if mv {
+            let below = resting.contains(rel_parent(&item.rel).0);
+            let same = |path: &PathBuf| dst.local_target(&rel).is_some_and(|target| win::same_folder(path, &target));
+            if below || item.is_dir && matches!(&item.src, ItemSrc::Local(path) if same(path)) {
+                // Hier liegt schon alles am richtigen Ort. Es darf auch an der Quelle nicht verschwinden.
+                if !below {
+                    shared.error(tf!(
+                        "{}: Quelle und Ziel sind derselbe Ordner",
+                        "{}: source and destination are the same folder",
+                        item.rel
+                    ));
+                }
+                mark_incomplete(&item.rel, &mut incomplete_dirs);
+                if item.is_dir {
+                    resting.insert(item.rel.clone());
+                }
+                shared.done_items.fetch_add(1, Relaxed);
+                shared.done_bytes.fetch_add(item.size, Relaxed);
+                continue;
+            }
+        }
+
         if item.is_dir {
+            if mv && item.link {
+                trace.links.insert(item.rel.clone());
+            }
             if same_dir && is_top {
                 let fresh = dst.unique(&rel)?;
                 renamed_roots.insert(top.to_owned(), fresh.clone());
@@ -950,7 +1055,7 @@ fn transfer_group(
             let existed = dst.has_dir(&rel);
             match dst.mkdir(&rel) {
                 Ok(()) if !existed => trace.dirs.push(rel.clone()),
-                Ok(()) => {}
+                Ok(()) => standing.push(rel),
                 Err(e) => {
                     shared.error(format!("{}: {e}", item.rel));
                     mark_incomplete(&item.rel, &mut incomplete_dirs);
@@ -970,22 +1075,9 @@ fn transfer_group(
                 shared.done_bytes.fetch_add(item.size, Relaxed);
                 continue;
             }
-            // Fortsetzung eines früheren Laufs: die Datei liegt schon in voller Größe im Ziel.
-            Ok(Some(dst_size)) if resume && dst_size == item.size && !(same_dir && is_top) => {
-                // Beim Verschieben fehlte dann nur noch das Entfernen der Quelle.
-                if mv && src.remove_file(item, shared).is_err() {
-                    mark_incomplete(&item.rel, &mut incomplete_dirs);
-                }
-                shared.done_items.fetch_add(1, Relaxed);
-                shared.done_bytes.fetch_add(item.size, Relaxed);
-                continue;
-            }
             Ok(Some(dst_size)) => {
                 let answer = if same_dir && is_top {
                     Answer::KeepBoth
-                } else if resume {
-                    // Eine angefangene Datei aus dem früheren Lauf: neu übertragen, ohne zu fragen.
-                    Answer::Overwrite
                 } else {
                     match policy {
                         Policy::OverwriteAll => Answer::Overwrite,
@@ -1049,7 +1141,8 @@ fn transfer_group(
                 shared.done_bytes.store(before + item.size, Relaxed);
                 shared.done_items.fetch_add(1, Relaxed);
                 let mut carried = true;
-                if mv {
+                // Beim Verschieben verschwindet danach die Quelle, außer hinter einer Verknüpfung.
+                if mv && !item.behind {
                     if let Err(e) = src.remove_file(item, shared) {
                         shared.error(tf!(
                             "{}: Quelle konnte nicht entfernt werden – {e}",
@@ -1078,18 +1171,33 @@ fn transfer_group(
 
     if mv {
         // Leere Quellordner von innen nach außen entfernen – nur wenn alles darin übertragen wurde.
-        for item in plan.iter().rev().filter(|i| i.is_dir) {
+        for item in plan.iter().rev().filter(|i| i.is_dir && !i.behind) {
             if !incomplete_dirs.contains(&item.rel) {
-                if let (Err(e), ItemSrc::Local(path)) = (src.remove_dir(item, shared), &item.src) {
-                    // Hält ein Programm den leeren Ordner fest, soll er nicht unbemerkt zurückbleiben.
-                    if shared.is_suspect(path) {
-                        shared.error(tf!(
-                            "{}: Ordner konnte nicht entfernt werden – {e}",
-                            "{}: folder could not be removed – {e}",
-                            item.rel
-                        ));
+                match (src.remove_dir(item, shared), &item.src) {
+                    (Ok(()), _) => {
+                        trace.links.remove(&item.rel);
                     }
+                    // Der Inhalt ist kopiert, die Verknüpfung aber noch da: auch das soll nicht unbemerkt bleiben.
+                    (Err(e), _) if item.link => shared.error(tf!(
+                        "{}: Verknüpfung konnte nicht entfernt werden – {e}",
+                        "{}: link could not be removed – {e}",
+                        item.rel
+                    )),
+                    // Hält ein Programm den leeren Ordner fest, soll er nicht unbemerkt zurückbleiben.
+                    (Err(e), ItemSrc::Local(path)) if shared.is_suspect(path) => shared.error(tf!(
+                        "{}: Ordner konnte nicht entfernt werden – {e}",
+                        "{}: folder could not be removed – {e}",
+                        item.rel
+                    )),
+                    _ => {}
                 }
+            }
+        }
+        // Ein Ordner im Ziel kann zugleich einer der Quellordner gewesen sein, die eben verschwunden sind: etwa wenn aus
+        // „Fotos" ein weiteres „Fotos" eine Ebene höher zieht. Er gehört aber zum Ergebnis.
+        for rel in standing {
+            if dst.local_target(&rel).is_some_and(|path| !path.is_dir()) && dst.mkdir(&rel).is_ok() {
+                trace.dirs.push(rel);
             }
         }
     }
@@ -1186,7 +1294,7 @@ fn undo_move(
         }
         shared.set_current(&file.from);
         let Some(src_item) = source(&file.to) else { continue };
-        let item = Item { src: src_item, rel: file.from.clone(), is_dir: false, size: file.size, modified: file.modified };
+        let item = Item::file(src_item, file.from.clone(), file.size, file.modified);
         if let Err(e) = move_back(&mut src, &mut dst, &item, &mut made, shared, taken()) {
             if e == CANCELLED {
                 return Err(e);
@@ -1195,10 +1303,40 @@ fn undo_move(
         }
         shared.done_items.fetch_add(1, Relaxed);
     }
+    // Leere Ordner bringt keine Datei mit zurück. Sie entstehen am alten Ort neu, bevor sie hier verschwinden.
+    let mut kept: HashSet<&String> = HashSet::new();
+    for dir in dirs {
+        if let Err(e) = make_path(&mut dst, dir, &mut made) {
+            shared.error(format!("{dir}: {e}"));
+            kept.insert(dir);
+        }
+    }
     // Was das Verschieben im Ziel an Ordnern angelegt hat, verschwindet wieder – sofern es jetzt leer ist.
-    for dir in dirs.iter().rev() {
+    for dir in dirs.iter().rev().filter(|dir| !kept.contains(dir)) {
         if let Some(src_item) = source(dir) {
-            let _ = src.remove_dir(&Item { src: src_item, rel: dir.clone(), is_dir: true, size: 0, modified: None }, shared);
+            let _ = src.remove_dir(&Item::dir(src_item, dir.clone()), shared);
+        }
+    }
+    // Führen beide Orte auf denselben Ordner, war es sein einziger. Dann entsteht er neu.
+    for dir in dirs {
+        if dst.local_target(dir).is_some_and(|path| !path.is_dir()) {
+            let _ = dst.mkdir(dir);
+        }
+    }
+    Ok(())
+}
+
+/// Legt einen Ordner an, samt denen darüber. `made`: darum hat sich der Auftrag schon gekümmert.
+fn make_path(dst: &mut DestFs, dir: &str, made: &mut HashSet<String>) -> Result<(), String> {
+    let mut path = String::new();
+    for part in dir.split('/').filter(|part| !part.is_empty()) {
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(part);
+        if !made.contains(&path) {
+            dst.mkdir(&path)?;
+            made.insert(path.clone());
         }
     }
     Ok(())
@@ -1216,19 +1354,7 @@ fn move_back(
     if dst.existing(&item.rel)?.is_some() {
         return Err(taken.to_owned());
     }
-    let (dir, _) = rel_parent(&item.rel);
-    if !dir.is_empty() && !made.contains(dir) {
-        let mut path = String::new();
-        for part in dir.split('/') {
-            if !path.is_empty() {
-                path.push('/');
-            }
-            path.push_str(part);
-            if made.insert(path.clone()) {
-                dst.mkdir(&path)?;
-            }
-        }
-    }
+    make_path(dst, rel_parent(&item.rel).0, made)?;
     match (&item.src, dst.local_target(&item.rel)) {
         (ItemSrc::Local(now), Some(home)) => {
             // Auf demselben Laufwerk genügt ein Umhängen; sonst kopieren und die Kopie am neuen Ort entfernen.

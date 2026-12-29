@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::ops::{Answer, Jobs, Request, Source};
+use crate::ops::{Answer, Jobs, Request, Source, Undo};
 use crate::vfs::{Bus, Location, Msg};
 
 pub fn test_bus() -> (Bus, mpsc::Receiver<Msg>) {
@@ -562,5 +562,400 @@ fn transfers_on_the_same_drive_wait_their_turn() {
     assert!(wait_finished(&mut jobs, parallel).is_empty());
     jobs.get(blocker).unwrap().shared.respond(Answer::SkipAll);
     wait_finished(&mut jobs, blocker);
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ------------------------------------------------ Gleicher Name, gleiche Größe, anderer Inhalt
+
+/// Führt eine Übertragung aus, beantwortet jede Frage mit `answer` und liefert, wonach gefragt wurde.
+/// `cancel_at`: bei der Frage nach dieser Datei wird abgebrochen.
+fn run_asked(mv: bool, names: &[&str], base: &Path, answer: Answer, cancel_at: Option<&str>) -> Vec<String> {
+    let (bus, _rx) = test_bus();
+    let mut jobs = Jobs::default();
+    let sources = names.iter().map(|name| source(&base.join("von"), name)).collect();
+    let id = jobs.start(Request::Transfer { sources, dest: Location::Local(base.join("nach")), mv }, &bus);
+    let (start, mut asked) = (Instant::now(), Vec::new());
+    loop {
+        let shared = &jobs.get(id).unwrap().shared;
+        if shared.finished.load(Relaxed) {
+            assert_eq!(*shared.errors.lock().unwrap(), Vec::<String>::new());
+            return asked;
+        }
+        if let Some((_, conflict)) = jobs.pending_conflict() {
+            // Bis die Antwort ankommt, steht dieselbe Frage noch einen Augenblick da.
+            if asked.last() != Some(&conflict.name) {
+                shared.respond(if cancel_at == Some(conflict.name.as_str()) { Answer::Cancel } else { answer });
+                asked.push(conflict.name);
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "Aufgabe hängt");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// `von` und `nach` mit gleichnamigen Dateien: `gleich.txt` ist auf beiden Seiten gleich groß, `lang.txt` nicht.
+fn same_names(name: &str) -> PathBuf {
+    let base = temp_dir(name);
+    for (file, text) in [("von/gleich.txt", "neu"), ("nach/gleich.txt", "alt"), ("von/lang.txt", "neu und lang"), ("nach/lang.txt", "alt"), ("von/frei.txt", "frei")] {
+        fs::create_dir_all(base.join(file).parent().unwrap()).unwrap();
+        fs::write(base.join(file), text).unwrap();
+    }
+    base
+}
+
+#[test]
+fn a_file_of_the_same_size_is_not_taken_for_a_copy() {
+    let read = |base: &Path, file: &str| fs::read_to_string(base.join(file)).ok();
+    for mv in [false, true] {
+        let base = same_names(&format!("gleich-gross-{mv}"));
+        let asked = run_asked(mv, &["frei.txt", "gleich.txt", "lang.txt"], &base, Answer::Skip, None);
+        assert_eq!(asked, ["gleich.txt", "lang.txt"]);
+        // Übersprungenes bleibt auf beiden Seiten, wie es war, auch beim Verschieben.
+        for (file, text) in [("von/gleich.txt", "neu"), ("nach/gleich.txt", "alt"), ("von/lang.txt", "neu und lang"), ("nach/lang.txt", "alt"), ("nach/frei.txt", "frei")] {
+            assert_eq!(read(&base, file).as_deref(), Some(text), "{file}, mv = {mv}");
+        }
+        assert_eq!(base.join("von/frei.txt").exists(), !mv);
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[test]
+fn a_canceled_transfer_asks_again_when_it_is_repeated() {
+    for mv in [false, true] {
+        let base = same_names(&format!("noch-einmal-{mv}"));
+        let names = ["frei.txt", "gleich.txt", "lang.txt"];
+        assert_eq!(run_asked(mv, &names, &base, Answer::Skip, Some("gleich.txt")), ["gleich.txt"]);
+        // Dieselbe Auswahl noch einmal: Was vom ersten Lauf im Ziel liegt, gilt nicht stillschweigend als erledigt.
+        let again: &[&str] = if mv { &names[1..] } else { &names };
+        let asked = run_asked(mv, again, &base, Answer::Skip, None);
+        assert_eq!(asked, again);
+        for (file, text) in [("von/gleich.txt", "neu"), ("nach/gleich.txt", "alt"), ("von/lang.txt", "neu und lang"), ("nach/lang.txt", "alt"), ("nach/frei.txt", "frei")] {
+            assert_eq!(fs::read_to_string(base.join(file)).unwrap(), text, "{file}, mv = {mv}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+// ------------------------------------------------ Verknüpfte Ordner und leere Ordner
+
+/// Legt eine Verknüpfung auf einen Ordner an (Junction, das geht ohne Administratorrechte).
+fn make_link(link: &Path, target: &Path) {
+    // mklink hält Schrägstriche für Schalter.
+    let plain = |path: &Path| path.to_string_lossy().replace('/', "\\");
+    let done = std::process::Command::new("cmd").args(["/C", "mklink", "/J", &plain(link), &plain(target)]).output().unwrap();
+    assert!(done.status.success() && is_link(link), "{done:?}");
+}
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+fn shift(sources: Vec<Source>, dest: PathBuf) -> Request {
+    Request::Transfer { sources, dest: Location::Local(dest), mv: true }
+}
+
+/// Von einem verknüpften Ordner geht nur die Verknüpfung, nicht der Inhalt dahinter.
+#[test]
+fn links_leave_their_target_alone() {
+    let base = temp_dir("verknuepft");
+    make_tree(&base.join("echt"));
+    make_link(&base.join("echt/sub/weiter"), &base.join("echt/leer"));
+    make_link(&base.join("verweis"), &base.join("echt"));
+    // Im Ziel gibt es den Ordner schon: es geht Datei für Datei, wie auf ein anderes Laufwerk.
+    fs::create_dir_all(base.join("ziel/verweis")).unwrap();
+    let errors = run(shift(vec![source(&base, "verweis")], base.join("ziel")), None);
+    assert_eq!(errors, Vec::<String>::new());
+    assert!(!is_link(&base.join("verweis")) && is_link(&base.join("echt/sub/weiter")));
+    fs::remove_dir(base.join("echt/sub/weiter")).unwrap();
+    fs::remove_dir(base.join("ziel/verweis/sub/weiter")).unwrap();
+    assert_same_tree(&base.join("echt"), &base.join("ziel/verweis"));
+    assert!(base.join("echt/a.txt").is_file() && base.join("echt/leer").is_dir());
+
+    make_link(&base.join("verweis"), &base.join("echt"));
+    let errors = run(Request::Delete { sources: vec![source(&base, "verweis")], permanent: true }, None);
+    assert_eq!(errors, Vec::<String>::new());
+    assert!(base.join("echt/sub/tief/c.txt").is_file() && !is_link(&base.join("verweis")));
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Verknüpfungen in einem Ordner, der Datei für Datei umzieht: ihnen wird nicht gefolgt, also bleiben sie stehen.
+#[test]
+fn links_inside_a_moved_folder_stay_where_they_are() {
+    let base = temp_dir("verknuepft-innen");
+    make_tree(&base.join("bilder"));
+    make_tree(&base.join("projekt"));
+    make_link(&base.join("projekt/sub/tief/bilder"), &base.join("bilder"));
+    fs::create_dir_all(base.join("ziel/projekt")).unwrap();
+    let errors = run(shift(vec![source(&base, "projekt")], base.join("ziel")), None);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("projekt/sub/tief/bilder"), "{errors:?}");
+    assert!(is_link(&base.join("projekt/sub/tief/bilder")) && base.join("bilder/a.txt").is_file());
+    assert!(!base.join("ziel/projekt/sub/tief/bilder").exists());
+    // Alles andere ist umgezogen, samt den Ordnern, die dabei leer wurden.
+    assert!(base.join("ziel/projekt/sub/tief/c.txt").is_file() && base.join("ziel/projekt/leer").is_dir());
+    assert!(!base.join("projekt/a.txt").exists() && !base.join("projekt/leer").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_link_that_leads_nowhere_is_not_removed_by_a_move() {
+    let base = temp_dir("verknuepft-weg");
+    make_tree(&base.join("echt"));
+    make_link(&base.join("verweis"), &base.join("echt"));
+    let from = source(&base, "verweis");
+    fs::create_dir_all(base.join("ziel/verweis")).unwrap();
+    fs::rename(base.join("echt"), base.join("abgezogen")).unwrap();
+    let errors = run(shift(vec![from], base.join("ziel")), None);
+    assert!(errors.len() == 1 && is_link(&base.join("verweis")), "{errors:?}");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Eine Verknüpfung zusammen mit dem Ordner, auf den sie zeigt: beide kommen vollständig an.
+#[test]
+fn a_link_can_be_moved_together_with_its_target() {
+    for names in [["echt", "verweis"], ["verweis", "echt"]] {
+        let base = temp_dir("verknuepft-beide");
+        make_tree(&base.join("vorlage"));
+        make_tree(&base.join("echt"));
+        make_link(&base.join("verweis"), &base.join("echt"));
+        for name in names {
+            fs::create_dir_all(base.join("ziel").join(name)).unwrap();
+        }
+        let errors = run(shift(names.map(|name| source(&base, name)).to_vec(), base.join("ziel")), None);
+        assert_eq!(errors, Vec::<String>::new());
+        for name in names {
+            assert_same_tree(&base.join("vorlage"), &base.join("ziel").join(name));
+            assert!(fs::symlink_metadata(base.join(name)).is_err(), "{name}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+/// Blieb die Verknüpfung stehen, liegt der Inhalt an beiden Orten. Das Zurücknehmen entfernt dann die Kopien und
+/// rührt das Original nicht an.
+#[test]
+fn undoing_half_a_move_of_a_link_removes_only_the_copies() {
+    for answer in [Answer::Cancel, Answer::Skip] {
+        let base = temp_dir("verknuepft-halb");
+        make_tree(&base.join("echt"));
+        make_link(&base.join("verweis"), &base.join("echt"));
+        fs::create_dir_all(base.join("ziel/verweis/sub/tief")).unwrap();
+        fs::write(base.join("ziel/verweis/sub/tief/c.txt"), "schon da").unwrap();
+        let (errors, records) = run_recorded(shift(vec![source(&base, "verweis")], base.join("ziel")), Some(answer));
+        assert_eq!(errors, Vec::<String>::new());
+        assert!(is_link(&base.join("verweis")) && base.join("ziel/verweis/a.txt").is_file());
+        let errors = run(Request::Undo(records), None);
+        purge_from_bin(&base);
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(fs::read_to_string(base.join("ziel/verweis/sub/tief/c.txt")).unwrap(), "schon da");
+        for name in ["a.txt", "groß.bin", "sub/b.txt", "sub/tief/c.txt"] {
+            assert!(base.join("echt").join(name).is_file(), "{name}");
+            assert!(name.ends_with("c.txt") || !base.join("ziel/verweis").join(name).exists(), "{name}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+/// Eine ganz umgezogene Verknüpfung kommt beim Zurücknehmen als Ordner wieder. Der echte Ordner bleibt, wie er ist.
+#[test]
+fn undoing_a_move_of_a_link_keeps_the_target() {
+    let base = temp_dir("verknuepft-heim");
+    make_tree(&base.join("vorlage"));
+    make_tree(&base.join("echt"));
+    make_link(&base.join("verweis"), &base.join("echt"));
+    fs::create_dir_all(base.join("ziel/verweis")).unwrap();
+    let (errors, records) = run_recorded(shift(vec![source(&base, "verweis")], base.join("ziel")), None);
+    assert_eq!(errors, Vec::<String>::new());
+    assert_eq!(run(Request::Undo(records), None), Vec::<String>::new());
+    assert_same_tree(&base.join("vorlage"), &base.join("echt"));
+    assert_same_tree(&base.join("vorlage"), &base.join("verweis"));
+    assert_eq!(fs::read_dir(base.join("ziel/verweis")).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Leere Ordner kommen beim Zurücknehmen mit zurück, auch wenn sonst nichts umgezogen ist.
+#[test]
+fn undoing_a_move_brings_empty_folders_back() {
+    let base = temp_dir("leer-heim");
+    make_tree(&base.join("vorlage"));
+    make_tree(&base.join("voll"));
+    fs::create_dir_all(base.join("hohl/innen/ganz innen")).unwrap();
+    for name in ["voll", "hohl"] {
+        fs::create_dir_all(base.join("ziel").join(name)).unwrap();
+        let (errors, records) = run_recorded(shift(vec![source(&base, name)], base.join("ziel")), None);
+        assert_eq!(errors, Vec::<String>::new());
+        assert!(!base.join(name).exists());
+        // Vier Dateien, sonst der eine innerste Ordner
+        assert_eq!(records.iter().map(Undo::count).sum::<usize>(), if name == "voll" { 4 } else { 1 });
+        assert_eq!(run(Request::Undo(records), None), Vec::<String>::new());
+        assert_eq!(fs::read_dir(base.join("ziel").join(name)).unwrap().count(), 0, "in ziel/{name} blieb etwas liegen");
+    }
+    assert_same_tree(&base.join("vorlage"), &base.join("voll"));
+    assert!(base.join("hohl/innen/ganz innen").is_dir());
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Dasselbe zwischen zwei echten Laufwerken: `TC_OTHER=<leerer Ordner auf einem anderen Laufwerk als %TEMP%>`
+#[test]
+#[ignore = "braucht ein zweites Laufwerk (TC_OTHER)"]
+fn moving_links_and_empty_folders_to_another_drive() {
+    let far = PathBuf::from(std::env::var("TC_OTHER").unwrap());
+    let base = temp_dir("anderes-laufwerk");
+    assert!(fs::rename(base.join("."), far.join("probe")).is_err(), "TC_OTHER liegt auf demselben Laufwerk");
+    make_tree(&base.join("vorlage"));
+    make_tree(&base.join("echt"));
+    make_tree(&base.join("ordner"));
+    make_link(&base.join("verweis"), &base.join("echt"));
+    make_link(&base.join("ordner/innen"), &base.join("echt"));
+    let sources = ["verweis", "ordner"].map(|name| source(&base, name)).to_vec();
+    let (errors, records) = run_recorded(shift(sources, far.clone()), None);
+    assert!(errors.len() == 1 && errors[0].contains("ordner/innen"), "{errors:?}");
+    assert_same_tree(&base.join("vorlage"), &base.join("echt"));
+    assert_same_tree(&base.join("vorlage"), &far.join("verweis"));
+    assert_same_tree(&base.join("vorlage"), &far.join("ordner"));
+    assert!(!is_link(&base.join("verweis")) && is_link(&base.join("ordner/innen")));
+
+    assert_eq!(run(Request::Undo(records), None), Vec::<String>::new());
+    fs::remove_dir(base.join("ordner/innen")).unwrap();
+    for name in ["echt", "verweis", "ordner"] {
+        assert_same_tree(&base.join("vorlage"), &base.join(name));
+    }
+    assert_eq!(fs::read_dir(&far).unwrap().count(), 0, "auf dem anderen Laufwerk blieb etwas liegen");
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ------------------------------------------------ Derselbe Ordner in anderer Schreibweise
+
+/// Wege zu `dir`, die Windows für denselben Ordner hält: in Großbuchstaben, über eine Verknüpfung neben ihm und, wo
+/// das geht, über die Netzwerkfreigabe dieses PCs.
+fn other_ways(dir: &Path) -> Vec<PathBuf> {
+    let plain = dir.to_string_lossy().into_owned();
+    let link = dir.with_extension("verweis");
+    make_link(&link, dir);
+    let share = PathBuf::from(format!("\\\\localhost\\{}", plain.replacen(':', "$", 1)));
+    [PathBuf::from(plain.to_uppercase()), link, share].into_iter().filter(|way| way.is_dir()).collect()
+}
+
+/// Verschieben in den Ordner, in dem alles schon liegt: es bleibt, wie es ist, samt leeren Ordnern.
+#[test]
+fn moving_into_the_same_folder_changes_nothing() {
+    let base = temp_dir("gleich");
+    let root = base.join("daten");
+    make_tree(&base.join("vorlage"));
+    make_tree(&root);
+    fs::create_dir_all(root.join("hohl/innen")).unwrap();
+    make_link(&root.join("verweis"), &root.join("hohl"));
+    for way in other_ways(&root) {
+        let sources = ["leer", "hohl", "verweis", "sub", "a.txt"].map(|name| source(&root, name)).to_vec();
+        let (errors, records) = run_recorded(shift(sources, way.clone()), None);
+        assert!(errors.len() == 1 && records.is_empty(), "{way:?}: {errors:?}");
+        assert_same_tree(&base.join("vorlage"), &root);
+        assert!(root.join("hohl/innen").is_dir() && root.join("verweis/innen").is_dir(), "{way:?}");
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Kopieren in denselben Ordner legt wie sonst Doppel daneben, statt nach dem Überschreiben mit sich selbst zu fragen.
+#[test]
+fn copying_into_the_same_folder_adds_duplicates() {
+    let base = temp_dir("gleich-kopie");
+    let root = base.join("daten");
+    make_tree(&root);
+    for (nr, way) in other_ways(&root).into_iter().enumerate() {
+        let sources = ["a.txt", "sub"].map(|name| source(&root, name)).to_vec();
+        let errors = run(Request::Transfer { sources, dest: Location::Local(way), mv: false }, None);
+        assert_eq!(errors, Vec::<String>::new());
+        let nr = nr + 2;
+        assert!(root.join(format!("a ({nr}).txt")).is_file() && root.join(format!("sub ({nr})/tief/c.txt")).is_file());
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Ein Ordner passt nicht in sich selbst, auch wenn das Ziel anders geschrieben ist oder noch gar nicht besteht.
+#[test]
+fn a_folder_is_not_moved_into_itself() {
+    let base = temp_dir("in-sich");
+    let root = base.join("daten");
+    make_tree(&base.join("vorlage"));
+    make_tree(&root);
+    for way in other_ways(&root) {
+        for inside in ["leer", "sub/tief", "neu/noch neuer"] {
+            for mv in [true, false] {
+                let request = Request::Transfer { sources: vec![source(&base, "daten")], dest: Location::Local(way.join(inside)), mv };
+                let errors = run(request, None);
+                assert!(errors.len() == 1 && errors[0].contains("daten"), "{way:?} {inside}: {errors:?}");
+                assert_same_tree(&base.join("vorlage"), &root);
+                assert!(!root.join("neu").exists() && fs::read_dir(root.join("leer")).unwrap().count() == 0);
+            }
+        }
+    }
+    // Eine Verknüpfung darf dagegen in den Ordner, auf den sie zeigt.
+    let link = root.with_extension("verweis");
+    let errors = run(shift(vec![source(&base, "daten.verweis")], root.join("sub")), None);
+    assert_eq!(errors, Vec::<String>::new());
+    assert!(is_link(&root.join("sub/daten.verweis")) && !is_link(&link));
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Führt der Name im Ziel über eine Verknüpfung zurück zur Quelle, gibt es dort nichts zu verschieben.
+#[test]
+fn a_folder_that_the_destination_links_to_stays() {
+    let base = temp_dir("rueckweg");
+    make_tree(&base.join("vorlage"));
+    make_tree(&base.join("ganz"));
+    make_tree(&base.join("teils"));
+    fs::create_dir_all(base.join("teils/sub/hohl")).unwrap();
+    fs::create_dir_all(base.join("ziel/teils")).unwrap();
+    make_link(&base.join("ziel/ganz"), &base.join("ganz"));
+    make_link(&base.join("ziel/teils/sub"), &base.join("teils/sub"));
+    let (errors, records) = run_recorded(shift(vec![source(&base, "ganz"), source(&base, "teils")], base.join("ziel")), None);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].starts_with("ganz: ") && errors[1].starts_with("teils/sub: "), "{errors:?}");
+    assert_same_tree(&base.join("vorlage"), &base.join("ganz"));
+    assert!(base.join("teils/sub/hohl").is_dir() && base.join("teils/sub/tief/c.txt").is_file());
+    // Der Rest von „teils" ist umgezogen und kommt auch wieder zurück.
+    assert!(!base.join("teils/a.txt").exists() && !base.join("teils/leer").exists());
+    assert_same_tree(&base.join("vorlage"), &base.join("ziel/teils"));
+    assert_eq!(run(Request::Undo(records), None), Vec::<String>::new());
+    assert_same_tree(&base.join("vorlage"), &base.join("teils"));
+    assert!(is_link(&base.join("ziel/teils/sub")) && !base.join("ziel/teils/leer").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Zieht aus „Fotos" ein weiteres „Fotos" eine Ebene höher, ist der Ordner im Ziel zugleich eine der Quellen. Leere
+/// Ordner darin gehen dabei nicht verloren, und das Zurücknehmen stellt alles wieder her.
+#[test]
+fn moving_up_into_a_folder_of_the_same_name_keeps_empty_folders() {
+    let base = temp_dir("ebene");
+    let fotos = base.join("Fotos");
+    // Der mittlere von drei gleichnamigen Ordnern
+    fs::create_dir_all(fotos.join("Fotos/Fotos")).unwrap();
+    let (errors, records) = run_recorded(shift(vec![source(&fotos, "Fotos")], base.clone()), None);
+    assert_eq!(errors, Vec::<String>::new());
+    assert!(fotos.join("Fotos").is_dir() && !fotos.join("Fotos/Fotos").exists());
+    assert_eq!(run(Request::Undo(records), None), Vec::<String>::new());
+    assert!(fotos.join("Fotos/Fotos").is_dir());
+    fs::remove_dir_all(&fotos).unwrap();
+
+    // Zwei Ordner, von denen der eine an die Stelle des anderen rückt
+    fs::create_dir_all(base.join("alt")).unwrap();
+    fs::create_dir_all(fotos.join("alt")).unwrap();
+    fs::create_dir_all(fotos.join("Fotos/alt")).unwrap();
+    fs::write(base.join("alt/1.txt"), "eins").unwrap();
+    fs::write(fotos.join("alt/2.txt"), "zwei").unwrap();
+    let sources = vec![source(&fotos, "Fotos"), source(&fotos, "alt")];
+    let (errors, records) = run_recorded(shift(sources, base.clone()), None);
+    assert_eq!(errors, Vec::<String>::new());
+    assert!(fotos.join("alt").is_dir() && !fotos.join("Fotos").exists());
+    assert!(base.join("alt/1.txt").is_file() && base.join("alt/2.txt").is_file());
+    assert_eq!(run(Request::Undo(records), None), Vec::<String>::new());
+    assert!(fotos.join("Fotos/alt").is_dir() && fotos.join("alt/2.txt").is_file() && base.join("alt/1.txt").is_file());
+
+    // Dasselbe über eine Verknüpfung im Ziel
+    fs::create_dir_all(base.join("q/b/c/leer")).unwrap();
+    fs::create_dir_all(base.join("z/b/c")).unwrap();
+    make_link(&base.join("z/b/c/leer"), &base.join("q/b/c"));
+    let errors = run(shift(vec![source(&base.join("q"), "b")], base.join("z")), None);
+    assert!(errors.is_empty() && base.join("z/b/c").is_dir(), "{errors:?}");
     let _ = fs::remove_dir_all(&base);
 }

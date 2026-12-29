@@ -929,7 +929,8 @@ impl App {
                     // Ohne Rückfrage geht es geradewegs in den Ordner des anderen Fensters – sofern dort etwas
                     // abgelegt werden kann und es nicht derselbe Ordner ist; sonst fragt der Dialog nach dem Ziel.
                     let ask = self.cfg.asks(if mv { Ask::Move } else { Ask::Copy });
-                    if !ask && dest.writable() && sources.iter().all(|s| s.dir != dest) {
+                    let here = sources.iter().any(|s| crate::ops::looks_same(&s.dir, &dest));
+                    if !ask && dest.writable() && !here {
                         self.jobs.start(Request::Transfer { sources, dest, mv }, &self.bus);
                         self.panes[a].tab_mut().clear_marks();
                     } else {
@@ -1427,7 +1428,8 @@ impl App {
             // Der Eintrag nennt, was zurückgenommen würde.
             let undo_label = match self.undo_stack.last() {
                 Some(UndoEntry::Rename { .. }) => t("Umbenennen rückgängig", "Undo rename").to_owned(),
-                Some(UndoEntry::Ops { records, .. }) => match records.last() {
+                // Blieb beim Verschieben eine Verknüpfung stehen, ist auch ein Kopieren dabei. Es heißt trotzdem Verschieben.
+                Some(UndoEntry::Ops { records, .. }) => match records.iter().max_by_key(|r| matches!(r, crate::ops::Undo::Moved { .. })) {
                     Some(crate::ops::Undo::Copied { .. }) => t("Kopieren rückgängig …", "Undo copy …").to_owned(),
                     Some(crate::ops::Undo::Moved { .. }) => t("Verschieben rückgängig …", "Undo move …").to_owned(),
                     _ => t("Löschen rückgängig …", "Undo delete …").to_owned(),

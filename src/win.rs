@@ -971,6 +971,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folders_are_told_apart_by_path_and_number() {
+        let folder = |real: Option<&str>, id| KnownFolder { real: real.map(str::to_owned), id };
+        let (one, two) = (Some((7, 42, 5)), Some((7, 43, 5)));
+        let here = folder(Some(r"\\?\d:\daten"), one);
+        assert!(here.same(&folder(Some(r"\\?\d:\daten"), one)) && here.same(&folder(Some(r"\\?\d:\daten"), None)));
+        // „Daten" und „daten" nebeneinander
+        assert!(!here.same(&folder(Some(r"\\?\d:\daten"), two)));
+        // Eine geklonte Platte hat dieselben Nummern.
+        assert!(!here.same(&folder(Some(r"\\?\e:\daten"), one)));
+        // Derselbe Ordner über eine Freigabe, ein anderer und ein alter Stand
+        assert!(here.same(&folder(Some(r"\\?\unc\pc\d$\daten"), one)));
+        assert!(!here.same(&folder(Some(r"\\?\unc\pc\d$\daten"), two)) && !here.same(&folder(Some(r"\\?\unc\pc\d$\daten"), None)));
+        assert!(!here.same(&folder(Some(r"\\?\unc\pc\d$\@gmt-2026.12.01-10.00.00\daten"), one)));
+        // Laufwerke, die ihren Pfad nicht nennen
+        assert!(here.same(&folder(None, one)) && !here.same(&folder(None, two)) && !here.same(&folder(None, None)));
+    }
+
+    #[test]
     fn a_linked_phone_opens_its_storage_and_keeps_its_name() {
         let root = PathBuf::from("C:\\Users\\x\\CrossDevice\\S22 Ultra");
         let phone = place_from(Some("S22 Ultra von Nikolaus".into()), "CrossDevice!!S-1-5-21!Root", root.clone(), true);
@@ -1144,6 +1162,56 @@ unsafe extern "system" fn copy_progress(
     let delta = (transferred - ctx.last).max(0) as u64;
     ctx.last = transferred;
     if (ctx.on_progress)(delta) { 0 } else { 1 }
+}
+
+/// Ist das derselbe Ordner? Auch dann, wenn er anders geschrieben ist oder der Weg über eine Verknüpfung, ein Laufwerk
+/// aus `subst` oder eine Freigabe führt. Lässt sich einer der beiden nicht öffnen: nein.
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+    let open = |path: &Path| OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok();
+    let known = |path: &Path, file: &File| {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let read = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
+        let number = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+        let created = ((info.ftCreationTime.dwHighDateTime as u64) << 32) | info.ftCreationTime.dwLowDateTime as u64;
+        KnownFolder {
+            real: path.canonicalize().ok().map(|path| path.to_string_lossy().to_lowercase()),
+            // Nicht jedes Laufwerk nennt eine Nummer, und nicht jede passt in dieses Feld.
+            id: (read && number != 0 && number != u64::MAX).then_some((info.dwVolumeSerialNumber, number, created)),
+        }
+    };
+    // Beide bleiben bis zum Vergleich offen, damit keine Nummer inzwischen neu vergeben wird.
+    let (Some(a_open), Some(b_open)) = (open(a), open(b)) else { return false };
+    known(a, &a_open).same(&known(b, &b_open))
+}
+
+/// Woran Windows einen Ordner erkennt
+struct KnownFolder {
+    /// Sein Pfad ohne Verknüpfungen und `subst`, in Kleinbuchstaben
+    real: Option<String>,
+    /// Nummer des Laufwerks, Nummer des Ordners darauf und Zeit der Erstellung
+    id: Option<(u32, u64, u64)>,
+}
+
+impl KnownFolder {
+    fn same(&self, other: &Self) -> bool {
+        let ids = self.id.zip(other.id).map(|(a, b)| a == b);
+        let Some((a, b)) = self.real.as_ref().zip(other.real.as_ref()) else { return ids == Some(true) };
+        if a == b {
+            // „Bilder" und „bilder" können nebeneinander stehen, wenn der Ordner das unterscheidet.
+            return ids != Some(false);
+        }
+        // Eine Freigabe hat einen anderen Pfad als der Ordner selbst. Zwei Laufwerke auf diesem PC sind dagegen nie
+        // dasselbe, auch wenn ihre Nummern gleich sind (kopierte Datenträger, Laufwerke von Cloudspeichern). Ein alter
+        // Stand des Ordners (Vorgängerversion) ist es auch nicht.
+        let (share, past) = (|path: &str| path.starts_with("\\\\?\\unc\\"), |path: &str| path.contains("\\@gmt-"));
+        (share(a) || share(b)) && past(a) == past(b) && ids == Some(true)
+    }
 }
 
 /// Kopiert eine Datei mit nativer Geschwindigkeit; Zeitstempel und Attribute bleiben erhalten.

@@ -2,6 +2,19 @@
 
 All notable changes to TurboCommander Lite are listed here.
 
+## 0.3.5 – 2026-12-29
+
+### Fixed
+- **Moving links to folders**: Moving such a link (a junction or a symbolic link) to another drive also took all files
+  out of the folder it points to. Now only the link disappears, and the folder keeps its files. Links inside a folder
+  that is moved to another drive stay in their old place and are reported. Before, an empty folder took their place.
+- **Moving within the same folder**: If both panes showed the same folder in different spellings, for example `D:\Data`
+  and a typed `d:\data`, moving something there deleted the empty folders in the selection without a message. The same
+  happened when one pane reached the folder through a link or a network share. Now such a move changes nothing and
+  says so, and copying creates duplicates such as *Name (2)*, as it does when both panes show the same spelling. Empty
+  folders also no longer disappear when a folder moves up into one of the same name.
+- Undoing a move to another drive also brings back empty folders. Before, they disappeared in both places.
+
 ## 0.3.4 – 2026-12-22
 
 ### Fixed
