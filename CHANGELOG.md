@@ -2,6 +2,18 @@
 
 All notable changes to TurboCommander Lite are listed here.
 
+## 0.3.6 – 2026-12-29
+
+### Fixed
+- **An archive with a file of its own name**: If an archive contained a file with the archive's own name, for example a
+  *Photos.zip* inside *Photos.zip*, extracting it next to the archive and choosing *Overwrite* destroyed the archive.
+  Now the archive always stays, and the extracted file becomes *Photos (2).zip*.
+- **Overwriting from archives**: The existing file was emptied before the new one had been read. If the archive was
+  damaged or the job was cancelled, the good old file was gone. Now it is only replaced when the new one is complete. For
+  files of 8 MB and more, this needs space for both for a moment, and another program must not have the old file open.
+- **Names with a colon in ZIP archives**: An entry with a full path such as `C:/Data/a.txt` was written to that place
+  instead of the chosen folder. Now everything stays inside the chosen folder, and colons in names become underscores.
+
 ## 0.3.5 – 2026-12-29
 
 ### Fixed

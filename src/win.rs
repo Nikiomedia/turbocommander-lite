@@ -1164,8 +1164,8 @@ unsafe extern "system" fn copy_progress(
     if (ctx.on_progress)(delta) { 0 } else { 1 }
 }
 
-/// Ist das derselbe Ordner? Auch dann, wenn er anders geschrieben ist oder der Weg über eine Verknüpfung, ein Laufwerk
-/// aus `subst` oder eine Freigabe führt. Lässt sich einer der beiden nicht öffnen: nein.
+/// Ist das derselbe Ordner oder dieselbe Datei? Auch dann, wenn der Pfad anders geschrieben ist oder über eine
+/// Verknüpfung, ein Laufwerk aus `subst` oder eine Freigabe führt. Lässt sich eins von beiden nicht öffnen: nein.
 pub fn same_folder(a: &Path, b: &Path) -> bool {
     use std::fs::{File, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
@@ -1188,6 +1188,29 @@ pub fn same_folder(a: &Path, b: &Path) -> bool {
     // Beide bleiben bis zum Vergleich offen, damit keine Nummer inzwischen neu vergeben wird.
     let (Some(a_open), Some(b_open)) = (open(a), open(b)) else { return false };
     known(a, &a_open).same(&known(b, &b_open))
+}
+
+/// Lässt sich die Datei ersetzen? Nein, wenn sie schreibgeschützt ist oder ein anderes Programm sie festhält.
+pub fn replaceable(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    std::fs::OpenOptions::new().access_mode(GENERIC_WRITE | DELETE).open(path).map(drop)
+}
+
+/// Setzt `fresh` auf einen Schlag an die Stelle von `target`. Rechte, Attribute und Erstellungszeit bleiben die der alten
+/// Datei.
+pub fn replace_file(target: &Path, fresh: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
+    // Vollständig aufgelöst dürfen die Pfade auch länger als 260 Zeichen sein.
+    let long = |path: &Path| wide_path(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+    let (old, new) = (long(target), long(fresh));
+    let flags = REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS;
+    if unsafe { ReplaceFileW(old.as_ptr(), new.as_ptr(), null(), flags, null(), null()) } != 0 {
+        return Ok(());
+    }
+    // Nicht jedes Laufwerk kann das. Umbenennen ersetzt die alte Datei auch, nur ohne ihre Eigenschaften.
+    std::fs::rename(fresh, target)
 }
 
 /// Woran Windows einen Ordner erkennt

@@ -798,30 +798,83 @@ impl DestFs {
 
     fn write(&mut self, rel: &str, reader: &mut dyn Read, modified: Option<i64>) -> Result<(), String> {
         match self {
-            DestFs::Local(base) => {
-                let target = base.join(rel.replace('/', "\\"));
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| io_msg(&e))?;
-                }
-                let file = File::create(&target).map_err(|e| io_msg(&e))?;
-                let mut writer = BufWriter::with_capacity(256 * 1024, file);
-                let result = pump(reader, &mut writer).and_then(|_| writer.flush());
-                match result {
-                    Ok(()) => {
-                        if let (Some(secs), Ok(file)) = (modified, writer.into_inner()) {
-                            if secs > 0 {
-                                let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(secs as u64));
-                            }
-                        }
-                        Ok(())
-                    }
-                    Err(e) => {
-                        drop(writer);
-                        let _ = fs::remove_file(&target);
-                        Err(err_text(&e))
-                    }
-                }
-            }
+            DestFs::Local(base) => write_file(&base.join(rel.replace('/', "\\")), reader, modified).map_err(|e| err_text(&e)),
+        }
+    }
+}
+
+/// Bis zu dieser Größe wird eine Datei im Speicher gesammelt, bevor sie eine vorhandene ersetzt. Bei vielen kleinen geht
+/// das weit schneller als der Umweg über eine zweite Datei.
+const SMALL: usize = 8 << 20;
+
+/// Schreibt eine Datei auf die Platte. Eine vorhandene wird erst ersetzt, wenn die neue vollständig ist: Ist das Archiv
+/// beschädigt oder wird abgebrochen, bleibt die alte, wie sie war.
+fn write_file(target: &Path, reader: &mut dyn Read, modified: Option<i64>) -> io::Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if !target.exists() {
+        let written = File::create(target).and_then(|file| fill(file, &[], reader, modified));
+        if written.is_err() {
+            let _ = fs::remove_file(target);
+        }
+        return written;
+    }
+    let mut start = Vec::new();
+    pump(&mut Read::take(&mut *reader, SMALL as u64), &mut start)?;
+    if start.len() < SMALL {
+        return overwrite(target, &start, modified);
+    }
+    // Ein Verweis bleibt stehen; ersetzt wird die Datei, zu der er führt.
+    let link = fs::symlink_metadata(target)?.file_type().is_symlink();
+    let target = if link { target.canonicalize()? } else { target.to_path_buf() };
+    win::replaceable(&target)?;
+    let (path, file) = beside(&target)?;
+    let result = fill(file, &start, reader, modified).and_then(|()| win::replace_file(&target, &path));
+    // Wäre die alte Datei trotz allem weg, dürfte nicht auch noch die neue verschwinden.
+    if result.is_err() && target.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    result
+}
+
+/// Schreibt `start` und den Rest aus `reader` in eine leere Datei und schließt sie.
+fn fill(file: File, start: &[u8], reader: &mut dyn Read, modified: Option<i64>) -> io::Result<()> {
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let result = writer.write_all(start).and_then(|()| pump(reader, &mut writer)).and_then(|_| writer.flush());
+    let (file, _) = writer.into_parts();
+    result.map(|()| set_time(&file, modified))
+}
+
+/// Ersetzt den Inhalt einer Datei. Ihre Eigenschaften bleiben.
+fn overwrite(target: &Path, content: &[u8], modified: Option<i64>) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(target)?;
+    let size = content.len() as u64;
+    // Zuerst die Länge: Ist das Laufwerk voll oder hat ein anderes Programm die Datei in den Speicher eingeblendet, zeigt
+    // es sich hier, und der alte Inhalt ist noch da.
+    file.set_len(size)?;
+    file.write_all(content)?;
+    set_time(&file, modified);
+    Ok(())
+}
+
+fn set_time(file: &File, modified: Option<i64>) {
+    if let Some(secs) = modified.filter(|&secs| secs > 0) {
+        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(secs as u64));
+    }
+}
+
+/// Legt neben `target` eine leere Datei an, die später an seine Stelle tritt.
+fn beside(target: &Path) -> io::Result<(PathBuf, File)> {
+    // Windows lässt 255 Zeichen zu, manches Schriftzeichen zählt doppelt.
+    let name: String = target.file_name().unwrap_or_default().to_string_lossy().chars().take(120).collect();
+    let mut n = 1;
+    loop {
+        let path = target.with_file_name(if n == 1 { format!("{name}.teil") } else { format!("{name}.{n}.teil") });
+        match File::create_new(&path) {
+            // Heißt ein Ordner so, meldet Windows „Zugriff verweigert".
+            Err(_) if n < 10_000 && fs::symlink_metadata(&path).is_ok() => n += 1,
+            file => return Ok((path, file?)),
         }
     }
 }
@@ -1003,6 +1056,15 @@ fn transfer_group(
     for rel in &unread {
         mark_incomplete(rel, &mut incomplete_dirs);
     }
+    // Das Archiv, aus dem gerade entpackt wird, darf eine Datei daraus nicht ersetzen. Fast immer zeigt schon die Größe,
+    // dass es eine andere Datei ist.
+    let archive = match &src_dir {
+        Location::Zip { archive, .. } => fs::metadata(archive).ok().map(|meta| (archive, meta.len())),
+        _ => None,
+    };
+    let itself = |target: Option<PathBuf>, size: u64| {
+        archive.zip(target).is_some_and(|((archive, len), target)| len == size && win::same_folder(archive, &target))
+    };
     // Ordner, die im Ziel über eine Verknüpfung wieder auf die Quelle führen, und alles darin
     let mut resting: HashSet<String> = HashSet::new();
     // Ordner, die es im Ziel schon gab
@@ -1080,8 +1142,9 @@ fn transfer_group(
                     Answer::KeepBoth
                 } else {
                     match policy {
-                        Policy::OverwriteAll => Answer::Overwrite,
                         Policy::SkipAll => Answer::Skip,
+                        _ if itself(dst.local_target(&rel), dst_size) => Answer::KeepBoth,
+                        Policy::OverwriteAll => Answer::Overwrite,
                         Policy::Ask => shared.ask(
                             Conflict { name: item.rel.clone(), dest: dest.display(), src_size: item.size, dst_size },
                             bus,
@@ -1133,6 +1196,12 @@ fn transfer_group(
             _ => src.read(item, &mut |reader| {
                 let mut progress = ProgressReader { inner: reader, shared };
                 dst.write(&rel, &mut progress, item.modified)
+            })
+            .inspect_err(|_| {
+                // Hält ein anderes Programm die Datei offen, die ersetzt werden soll?
+                if let Some((target, e)) = dst.local_target(&rel).and_then(|path| win::replaceable(&path).err().map(|e| (path, e))) {
+                    shared.in_use(&target, &e);
+                }
             }),
         };
         match result {
@@ -1616,4 +1685,40 @@ pub fn spawn_dir_sizes(tab: u64, loc: Location, names: Vec<String>, bus: Bus, ca
             bus.send(Msg::DirSize { tab, loc: loc.clone(), name, size: total, done: true });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bricht das Lesen mitten in der Datei ab, bleibt die vorhandene, wie sie war, und eine neue verschwindet wieder.
+    #[test]
+    fn an_interrupted_write_leaves_the_old_file_alone() {
+        struct Torn(usize);
+        impl Read for Torn {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.min(buf.len());
+                self.0 -= n;
+                if n == 0 { Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED)) } else { Ok(n) }
+            }
+        }
+        let dir = crate::ops_test::temp_dir("abgerissen");
+        fs::write(dir.join("alt.bin"), "alt").unwrap();
+        let mut dst = DestFs::Local(dir.clone());
+        for (name, size) in [("alt.bin", 700_000), ("alt.bin", SMALL + 700_000), ("unter/neu.bin", 700_000)] {
+            assert_eq!(dst.write(name, &mut Torn(size), None).err().as_deref(), Some(CANCELLED));
+        }
+        assert_eq!(fs::read_to_string(dir.join("alt.bin")).unwrap(), "alt");
+        assert_eq!((fs::read_dir(&dir).unwrap().count(), fs::read_dir(dir.join("unter")).unwrap().count()), (2, 0));
+        // Sehr lange Namen: der Zusatz der Zwischendatei darf sie nicht zu lang machen.
+        let content = vec![b'n'; SMALL + 1];
+        for name in ["ä".repeat(251), "😀".repeat(125)] {
+            let name = format!("{name}.txt");
+            fs::write(dir.join(&name), "alt").unwrap();
+            dst.write(&name, &mut &content[..], None).unwrap();
+            assert!(fs::read(dir.join(&name)).unwrap() == content);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -38,13 +38,18 @@ fn zip_time(dt: Option<zip::DateTime>) -> Option<i64> {
 
 pub fn index(archive: &mut Archive) -> Vec<ZipItem> {
     let mut out = Vec::with_capacity(archive.len());
+    let mut renamed = Vec::new();
     for i in 0..archive.len() {
         let Ok(file) = archive.by_index_raw(i) else { continue };
         let Ok(name) = file.name() else { continue };
-        let raw = name.replace('\\', "/");
+        // Ein Doppelpunkt führte als „C:/…" aus dem Zielordner hinaus und in „10:30.txt" zu einem verborgenen Datenstrom.
+        let raw = name.replace('\\', "/").replace(':', "_");
         let path = raw.trim_matches('/').to_owned();
         if path.is_empty() || path.split('/').any(|part| part == "..") {
             continue;
+        }
+        if name.contains(':') {
+            renamed.push(out.len());
         }
         out.push(ZipItem {
             index: i,
@@ -54,7 +59,31 @@ pub fn index(archive: &mut Archive) -> Vec<ZipItem> {
             modified: zip_time(file.last_modified()),
         });
     }
+    if !renamed.is_empty() {
+        number_clashes(&mut out, &renamed);
+    }
     out
+}
+
+/// Heißt eine umbenannte Datei jetzt wie eine andere im Archiv, bekommt sie eine Nummer. Sonst ginge eine von beiden
+/// verloren.
+fn number_clashes(items: &mut [ZipItem], renamed: &[usize]) {
+    let mut kept = renamed.iter().copied().peekable();
+    let others = items.iter().enumerate().filter(|(i, _)| kept.next_if_eq(i).is_none());
+    // Name in Kleinbuchstaben und die nächste Nummer dafür
+    let mut taken: HashMap<String, usize> = others.map(|(_, item)| (item.path.to_lowercase(), 2)).collect();
+    for &i in renamed {
+        let path = items[i].path.clone();
+        let name = path.rfind('/').map_or(0, |slash| slash + 1);
+        let (stem, ext) = crate::util::split_ext(&path[name..]);
+        let dot = if ext.is_empty() { "" } else { "." };
+        while !items[i].is_dir && taken.contains_key(&items[i].path.to_lowercase()) {
+            let n = taken.entry(path.to_lowercase()).or_insert(2);
+            items[i].path = format!("{}{stem} ({n}){dot}{ext}", &path[..name]);
+            *n += 1;
+        }
+        taken.entry(items[i].path.to_lowercase()).or_insert(2);
+    }
 }
 
 /// Direkte Kinder von `inner` aus dem Inhaltsverzeichnis eines Archivs (gleich welchen Formats).

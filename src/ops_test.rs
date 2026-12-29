@@ -959,3 +959,230 @@ fn moving_up_into_a_folder_of_the_same_name_keeps_empty_folders() {
     assert!(errors.is_empty() && base.join("z/b/c").is_dir(), "{errors:?}");
     let _ = fs::remove_dir_all(&base);
 }
+
+// ------------------------------------------------ Überschreiben beim Entpacken
+
+/// Ein ZIP mit diesen Dateien, ungepackt, damit ihr Inhalt darin wiederzufinden ist
+fn make_zip(path: &Path, files: &[(&str, &[u8])]) {
+    use std::io::Write;
+    let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    let time = zip::DateTime::from_date_and_time(2020, 2, 3, 4, 5, 6).unwrap();
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).last_modified_time(time);
+    for (name, content) in files {
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(content).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+/// Alles, was im Archiv obenauf liegt, nach `dest`
+fn unpack(archive: &Path, dest: &Path) -> Request {
+    let dir = Location::Zip { archive: archive.to_path_buf(), inner: String::new() };
+    let entries = crate::archive::list(archive, "").unwrap().entries;
+    let sources = entries.iter().map(|e| Source { dir: dir.clone(), name: e.name.clone(), is_dir: e.is_dir, size: e.size }).collect();
+    Request::Transfer { sources, dest: Location::Local(dest.to_path_buf()), mv: false }
+}
+
+/// Die Namen in einem Ordner
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// Das Archiv enthält eine Datei mit seinem eigenen Namen und wird dort entpackt, wo es liegt.
+#[test]
+fn an_archive_survives_a_file_of_its_own_name() {
+    let base = temp_dir("zip-selbst");
+    let dir = base.join("Ordner");
+    fs::create_dir_all(dir.join("unter")).unwrap();
+    let mut ways = other_ways(&dir);
+    ways.push(dir.clone());
+    for way in ways {
+        for (inner, inside) in [("Daten.zip", "Daten.zip"), ("unter/daten.zip", "unter\\Daten.zip")] {
+            let archive = dir.join(inside);
+            make_zip(&archive, &[("z.txt", b"z"), (inner, b"innen"), ("a.txt", b"a")]);
+            let before = fs::read(&archive).unwrap();
+            let (errors, records) = run_recorded(unpack(&archive, &way), Some(Answer::Overwrite));
+            assert!(errors.is_empty(), "{way:?} {inner}: {errors:?}");
+            assert!(fs::read(&archive).unwrap() == before, "{way:?} {inner}: das Archiv ist nicht mehr dasselbe");
+            let copy = dir.join(inner.replace(".zip", " (2).zip"));
+            assert_eq!(fs::read(&copy).unwrap(), b"innen");
+            assert_eq!((fs::read(dir.join("a.txt")).unwrap(), fs::read(dir.join("z.txt")).unwrap()), (b"a".to_vec(), b"z".to_vec()));
+            // Zurückgenommen wird nur, was dazukam.
+            assert_eq!(run(Request::Undo(records), None), Vec::<String>::new());
+            assert!(!copy.exists() && !dir.join("a.txt").exists() && fs::read(&archive).unwrap() == before);
+            fs::remove_file(&archive).unwrap();
+        }
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Kleine Dateien werden im Speicher gesammelt, große neben der alten. Diese Größen treffen beides.
+const SMALL_AND_LARGE: [usize; 2] = [700_000, 9_000_000];
+
+/// Lässt sich eine Datei nicht ganz entpacken, bleibt die vorhandene, wie sie war.
+#[test]
+fn a_damaged_archive_does_not_cost_the_existing_file() {
+    for size in SMALL_AND_LARGE {
+        let base = temp_dir("zip-kaputt");
+        let (archive, dest) = (base.join("Daten.zip"), base.join("ziel"));
+        fs::create_dir_all(&dest).unwrap();
+        let content = vec![b'n'; size];
+        make_zip(&archive, &[("gross.bin", &content), ("neu.bin", &content), ("heil.txt", b"heil")]);
+        // Je ein Byte in den beiden großen Dateien ändern: die Prüfsumme stimmt dann nicht mehr.
+        let mut bytes = fs::read(&archive).unwrap();
+        bytes[size - 1000] = b'x';
+        bytes[2 * size - 1000] = b'x';
+        fs::write(&archive, bytes).unwrap();
+        fs::write(dest.join("gross.bin"), "die gute Fassung").unwrap();
+        fs::write(dest.join("heil.txt"), "alt").unwrap();
+        let errors = run(unpack(&archive, &dest), Some(Answer::Overwrite));
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(fs::read_to_string(dest.join("gross.bin")).unwrap_or_default(), "die gute Fassung");
+        assert_eq!(fs::read_to_string(dest.join("heil.txt")).unwrap(), "heil");
+        assert_eq!(names_in(&dest), ["gross.bin", "heil.txt"]);
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+/// Die neue Datei tritt an die Stelle der alten, mit deren Eigenschaften. Geht das nicht, bleibt die alte.
+#[test]
+fn unpacking_over_a_file_replaces_it_as_a_whole() {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    for size in SMALL_AND_LARGE {
+        let base = temp_dir("zip-ersetzen");
+        // Einmal ist der Pfad länger, als Windows es ohne Weiteres zulässt.
+        let long = if size == SMALL_AND_LARGE[0] { 4 } else { 120 };
+        let (archive, dest) = (base.join("Daten.zip"), base.join("o".repeat(long)).join("p".repeat(long)));
+        fs::create_dir_all(&dest).unwrap();
+        // Eine Datei und ein Ordner mit Namen, die sonst die Zwischendatei bekäme, gehören jemand anderem.
+        let (target, foreign) = (dest.join("a.txt"), dest.join("a.txt.teil"));
+        fs::write(&foreign, "fremd").unwrap();
+        fs::create_dir(dest.join("a.txt.2.teil")).unwrap();
+        let new = vec![b'n'; size];
+        make_zip(&archive, &[("a.txt", &new)]);
+        let overwrite = || run(unpack(&archive, &dest), Some(Answer::Overwrite));
+        // Die alte Datei ist einmal kürzer, einmal länger als die neue.
+        for old in ["alt".to_owned(), "alt".repeat(size / 2)] {
+            let state = |path: &Path| match fs::read(path).unwrap() {
+                bytes if bytes == new => "neu",
+                bytes if bytes == old.as_bytes() => "alt",
+                _ => "etwas anderes",
+            };
+            use std::io::Write;
+            let _ = fs::remove_file(&target);
+            let mut hidden = fs::OpenOptions::new().write(true).create_new(true).attributes(2).open(&target).unwrap();
+            hidden.write_all(old.as_bytes()).unwrap();
+            drop(hidden);
+            let created = fs::metadata(&target).unwrap().creation_time();
+            assert_eq!((overwrite(), state(&target)), (vec![], "neu"));
+            let meta = fs::metadata(&target).unwrap();
+            assert!(meta.file_attributes() & 2 != 0 && meta.creation_time() == created, "Eigenschaften gingen verloren");
+            let local = chrono::DateTime::<chrono::Local>::from(meta.modified().unwrap());
+            assert_eq!(local.format("%Y-%m-%d %H:%M:%S").to_string(), "2020-02-03 04:05:06");
+
+            let protect = |on: bool| {
+                let mut rights = fs::metadata(&target).unwrap().permissions();
+                rights.set_readonly(on);
+                fs::set_permissions(&target, rights).unwrap();
+            };
+            fs::write(&target, &old).unwrap();
+            protect(true);
+            assert_eq!((overwrite().len(), state(&target)), (1, "alt"));
+            protect(false);
+
+            // In einem anderen Programm offen, das dabei mehr oder weniger erlaubt: 1 lesen, 2 schreiben, 4 löschen
+            for (share, allowed) in [(7, true), (3, size == SMALL_AND_LARGE[0]), (1, false), (0, false)] {
+                fs::write(&target, &old).unwrap();
+                let held = fs::OpenOptions::new().read(true).share_mode(share).open(&target).unwrap();
+                let errors = overwrite();
+                drop(held);
+                assert_eq!((errors.is_empty(), state(&target)), (allowed, if allowed { "neu" } else { "alt" }), "Freigabe {share}: {errors:?}");
+            }
+            assert_eq!(names_in(&dest), ["a.txt", "a.txt.2.teil", "a.txt.teil"]);
+            assert_eq!(fs::read_to_string(&foreign).unwrap(), "fremd");
+
+            // Über einen Verweis auf eine Datei hinweg; den anzulegen erlaubt Windows nicht jedem.
+            let real = base.join("echt.txt");
+            fs::write(&real, &old).unwrap();
+            fs::remove_file(&target).unwrap();
+            if std::os::windows::fs::symlink_file(&real, &target).is_ok() {
+                assert_eq!((overwrite(), state(&real)), (vec![], "neu"));
+                assert!(fs::symlink_metadata(&target).unwrap().file_type().is_symlink(), "der Verweis ist weg");
+                fs::remove_file(&target).unwrap();
+            } else {
+                println!("ohne Verweis geprüft");
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+/// Kein Eintrag gelangt aus dem Zielordner hinaus, auch nicht mit einem vollständigen Pfad.
+#[test]
+fn a_zip_entry_cannot_leave_the_destination() {
+    let base = temp_dir("zip-hinaus");
+    let (archive, dest, outside) = (base.join("Daten.zip"), base.join("ziel"), base.join("draussen.txt"));
+    fs::create_dir_all(&dest).unwrap();
+    let full = outside.to_string_lossy().replace('\\', "/");
+    make_zip(&archive, &[(&full, b"boese"), ("../auch.txt", b"boese"), ("10:30.txt", b"Termin"), ("gut.txt", b"gut")]);
+    assert_eq!(run(unpack(&archive, &dest), None), Vec::<String>::new());
+    assert_eq!(names_in(&base), ["Daten.zip", "ziel"]);
+    // Auch nicht mit Schreibweisen, die Windows von sich aus zurechtrückt. Ob sie dabei entpackt werden, ist gleich.
+    let tricks = base.join("Tricks.zip");
+    let names = [".. /a.txt", "../ b.txt", "..\\c.txt", ".../d.txt", "x/.. /.. /e.txt", "//localhost/C$/f.txt", "\\\\?\\C:\\g.txt", ". ./h.txt", "x/../../i.txt"];
+    make_zip(&tricks, &names.map(|name| (name, &b"boese"[..])));
+    let _ = run(unpack(&tricks, &base.join("tricks")), Some(Answer::Overwrite));
+    assert_eq!(names_in(&base), ["Daten.zip", "Tricks.zip", "tricks", "ziel"]);
+    let _ = fs::remove_dir_all(base.join("tricks"));
+    // Was einen Doppelpunkt im Namen hat, geht trotzdem nicht verloren.
+    assert_eq!(fs::read(dest.join(full.replace(':', "_"))).unwrap(), b"boese");
+    assert_eq!((fs::read(dest.join("10_30.txt")).unwrap(), fs::read(dest.join("gut.txt")).unwrap()), (b"Termin".to_vec(), b"gut".to_vec()));
+    assert_eq!(names_in(&dest).len(), 3);
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Zwei Dateien, die sich nur im Doppelpunkt unterscheiden, kommen beide an.
+#[test]
+fn files_that_differ_only_in_a_colon_are_both_unpacked() {
+    let base = temp_dir("zip-doppelpunkt");
+    let (archive, dest) = (base.join("Daten.zip"), base.join("ziel"));
+    fs::create_dir_all(&dest).unwrap();
+    make_zip(&archive, &[("a/10:30.txt", b"eins"), ("a/10_30.txt", b"zwei"), ("a/10_30 (2).txt", b"drei"), ("A/10::30", b"vier"), ("a/10_:30", b"fuenf")]);
+    assert_eq!(run(unpack(&archive, &dest), None), Vec::<String>::new());
+    let read = |name: &str| fs::read_to_string(dest.join("a").join(name)).unwrap();
+    assert_eq!(names_in(&dest.join("a")), ["10_30 (2).txt", "10_30 (3).txt", "10_30.txt", "10__30", "10__30 (2)"]);
+    assert_eq!([read("10_30.txt"), read("10_30 (2).txt"), read("10_30 (3).txt")], ["zwei", "drei", "eins"]);
+    assert_eq!([read("10__30"), read("10__30 (2)")], ["vier", "fuenf"]);
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Hat ein anderes Programm die alte Datei in den Speicher eingeblendet, lässt Windows sie nicht kürzen. Dann bleibt sie
+/// ganz, statt vorn neu und hinten alt zu sein.
+#[test]
+fn a_file_mapped_by_another_program_is_not_half_overwritten() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile};
+    let base = temp_dir("zip-eingeblendet");
+    let (archive, dest) = (base.join("Daten.zip"), base.join("ziel"));
+    fs::create_dir_all(&dest).unwrap();
+    make_zip(&archive, &[("a.txt", b"neu")]);
+    let old = "alt".repeat(100_000);
+    fs::write(dest.join("a.txt"), &old).unwrap();
+    let file = fs::File::open(dest.join("a.txt")).unwrap();
+    unsafe {
+        let mapping = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        assert!(!view.Value.is_null());
+        assert_eq!(run(unpack(&archive, &dest), Some(Answer::Overwrite)).len(), 1);
+        assert!(fs::read_to_string(dest.join("a.txt")).unwrap() == old);
+        UnmapViewOfFile(view);
+        CloseHandle(mapping);
+    }
+    drop(file);
+    assert_eq!(run(unpack(&archive, &dest), Some(Answer::Overwrite)), Vec::<String>::new());
+    assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "neu");
+    let _ = fs::remove_dir_all(&base);
+}
